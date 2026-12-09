@@ -7,6 +7,8 @@ import WordExtractor from "word-extractor";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import { spawn } from "child_process";
+import fs from "fs/promises";
+import os from "os";
 import sharp from "sharp";
 
 dotenv.config();
@@ -215,6 +217,80 @@ async function startServer() {
     } catch (error: any) {
       console.error("[API rotate-image] Error rotating image:", error);
       res.status(500).json({ error: `Lỗi khi xoay ảnh: ${error.message || error}` });
+    }
+  });
+
+  // Vector-preserving PDF decryption / repair via Ghostscript
+  app.post("/api/unlock-pdf", upload.single("file"), async (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ error: "Vui lòng chọn tệp PDF để giải mã." });
+    }
+
+    let tempDir: string | null = null;
+    try {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pdf-unlock-"));
+      const inputPath = path.join(tempDir, "input.pdf");
+      const outputPath = path.join(tempDir, "output.pdf");
+      await fs.writeFile(inputPath, req.file.buffer);
+
+      const password = typeof req.body?.password === "string" ? req.body.password : "";
+      const gsArgs = [
+        "-q",
+        "-dNOPAUSE",
+        "-dBATCH",
+        "-dSAFER",
+        "-sDEVICE=pdfwrite",
+        "-dPDFSETTINGS=/prepress",
+        ...(password ? [`-sPDFPassword=${password}`] : []),
+        `-sOutputFile=${outputPath}`,
+        inputPath,
+      ];
+
+      const gsResult = await new Promise<{ code: number; stderr: string }>((resolve, reject) => {
+        const proc = spawn("gs", gsArgs);
+        let stderr = "";
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          reject(new Error("Quá thời gian xử lý giải mã PDF."));
+        }, 60000);
+
+        proc.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+        proc.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        proc.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code: code ?? 1, stderr });
+        });
+      });
+
+      if (gsResult.code !== 0) {
+        const lowerErr = gsResult.stderr.toLowerCase();
+        if (lowerErr.includes("password") || lowerErr.includes("encrypted")) {
+          return res.status(401).json({
+            error: password
+              ? "Mật khẩu mở tệp PDF không chính xác."
+              : "Tệp PDF yêu cầu mật khẩu mở tệp.",
+          });
+        }
+        return res.status(500).json({
+          error: `Không thể giải mã PDF bằng trình xử lý vector: ${gsResult.stderr.slice(0, 200)}`,
+        });
+      }
+
+      const outBuffer = await fs.readFile(outputPath);
+      res.setHeader("Content-Type", "application/pdf");
+      res.send(outBuffer);
+    } catch (error: any) {
+      console.error("[API unlock-pdf] Error unlocking PDF:", error);
+      res.status(500).json({ error: `Lỗi khi giải mã PDF: ${error.message || error}` });
+    } finally {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   });
 

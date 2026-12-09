@@ -29,11 +29,12 @@ import {
   ArrowDown,
   GripVertical,
   Facebook,
-  Layers
+  Layers,
+  Unlock
 } from 'lucide-react';
 import { motion, AnimatePresence, Reorder } from 'motion/react';
 import * as pdfjsLib from 'pdfjs-dist';
-import { PDFDocument, degrees } from 'pdf-lib';
+import { PDFDocument, degrees } from '@cantoo/pdf-lib';
 import JSZip from 'jszip';
 import heic2any from 'heic2any';
 import { changeDpi } from './lib/dpiUtils';
@@ -41,8 +42,9 @@ import { convertDocxToPdf, convertDocToPdf } from './lib/docxToPdf';
 import { PdfSplitModal } from './components/PdfSplitModal';
 import { ImageRotateModal } from './components/ImageRotateModal';
 import { PdfOrganizeModal, OrganizePdfExecuteItem } from './components/PdfOrganizeModal';
+import { PdfUnlockModal, UnlockPdfExecuteItem } from './components/PdfUnlockModal';
 import { rotateImagePreserveOriginal } from './lib/imageRotate';
-import { loadResilientPdfDocument, copyPagesResilient } from './lib/pdfResilient';
+import { loadResilientPdfDocument, copyPagesResilient, unlockPdfFile } from './lib/pdfResilient';
 // Removed AIOCRTool as per user request to use Iframe instead
 
 // Set up PDF.js worker using unpkg for better reliability with .mjs files
@@ -56,6 +58,7 @@ type ToolAction =
   | 'MERGE_PDF' 
   | 'SPLIT_PDF' 
   | 'ORGANIZE_PDF'
+  | 'UNLOCK_PDF'
   | 'ROTATE_IMAGE'
   | 'EXTRACT_TEXT_AI'
   | 'PHOTOPEA'
@@ -128,6 +131,14 @@ const TOOLS: Tool[] = [
     title: 'Sắp xếp, Xoay, Xóa, Trích xuất & Chèn PDF', 
     icon: <Layers className="w-10 h-10 text-blue-600" />, 
     description: 'Sắp xếp thứ tự, xoay, xóa, trích xuất trang và chèn trang từ PDF khác trong một công cụ',
+    accept: '.pdf',
+    multiple: true
+  },
+  { 
+    id: 'UNLOCK_PDF', 
+    title: 'Giải mã PDF (Mở khóa)', 
+    icon: <Unlock className="w-10 h-10 text-amber-600" />, 
+    description: 'Gỡ khóa chống chỉnh sửa/in ấn hoặc giải mã PDF có mật khẩu, giữ nguyên định dạng vector gốc',
     accept: '.pdf',
     multiple: true
   },
@@ -393,6 +404,8 @@ export default function App() {
   const [showOrganizePdfModal, setShowOrganizePdfModal] = useState(false);
   const [organizePdfFile, setOrganizePdfFile] = useState<File | null>(null);
   const [organizePdfExtraFiles, setOrganizePdfExtraFiles] = useState<File[]>([]);
+  const [showUnlockPdfModal, setShowUnlockPdfModal] = useState(false);
+  const [unlockPdfModalFiles, setUnlockPdfModalFiles] = useState<File[]>([]);
 
   const formatBytes = (bytes: number): string => {
     if (bytes === 0) return '0 B';
@@ -522,6 +535,15 @@ export default function App() {
         setOrganizePdfFile(pdfFiles[0]);
         setOrganizePdfExtraFiles(pdfFiles.slice(1));
         setShowOrganizePdfModal(true);
+        return;
+      } else if (action === 'UNLOCK_PDF') {
+        const pdfFiles = filesArray.filter(f => f.name.toLowerCase().endsWith('.pdf'));
+        if (pdfFiles.length === 0) {
+          setStatus({ message: `❌ Vui lòng chỉ chọn tệp định dạng .pdf.`, type: 'error' });
+          return;
+        }
+        setUnlockPdfModalFiles(pdfFiles);
+        setShowUnlockPdfModal(true);
         return;
       } else if (needsSettings) {
         setToolInput({
@@ -1181,6 +1203,85 @@ export default function App() {
     }
   };
 
+  const handleExecuteUnlockPdfs = async ({
+    items,
+    dpi,
+  }: {
+    items: UnlockPdfExecuteItem[];
+    dpi: number;
+  }) => {
+    if (items.length === 0) return;
+    setStatus({ message: 'Đang chuẩn bị giải mã PDF...', type: 'loading' });
+
+    try {
+      const results: { bytes: Uint8Array; filename: string; method: 'vector' | 'raster' }[] = [];
+      const usedNames = new Set<string>();
+
+      const getUniquePdfName = (desired: string) => {
+        if (!usedNames.has(desired)) {
+          usedNames.add(desired);
+          return desired;
+        }
+        const stem = desired.replace(/\.pdf$/i, '');
+        let counter = 2;
+        while (usedNames.has(`${stem}_${counter}.pdf`)) {
+          counter++;
+        }
+        const unique = `${stem}_${counter}.pdf`;
+        usedNames.add(unique);
+        return unique;
+      };
+
+      for (let i = 0; i < items.length; i++) {
+        const { file, password } = items[i];
+        setStatus({
+          message: `Đang giải mã (${i + 1}/${items.length}): ${file.name}...`,
+          type: 'loading',
+        });
+
+        const res = await unlockPdfFile(file, {
+          password,
+          dpi,
+          onStatus: (msg) => setStatus({ message: msg, type: 'loading' }),
+        });
+
+        const baseName = file.name.replace(/\.pdf$/i, '');
+        results.push({
+          bytes: res.bytes,
+          filename: getUniquePdfName(`${baseName}_unlocked.pdf`),
+          method: res.method,
+        });
+      }
+
+      if (results.length === 1) {
+        downloadBlob(
+          new Blob([results[0].bytes], { type: 'application/pdf' }),
+          results[0].filename
+        );
+      } else {
+        setStatus({ message: 'Đang nén các tệp PDF đã giải mã...', type: 'loading' });
+        const zip = new JSZip();
+        for (const r of results) {
+          zip.file(r.filename, r.bytes);
+        }
+        const zipBlob = await zip.generateAsync({ type: 'blob' });
+        downloadBlob(zipBlob, 'unlocked_pdfs.zip');
+      }
+
+      const allVector = results.every((r) => r.method === 'vector');
+      setStatus({
+        message: allVector
+          ? `✅ Đã giải mã ${results.length} tệp PDF thành công (giữ nguyên định dạng vector gốc)!`
+          : `✅ Đã giải mã ${results.length} tệp PDF thành công!`,
+        type: 'success',
+      });
+    } catch (err: any) {
+      console.error(err);
+      setStatus({ message: `❌ ${err.message || 'Có lỗi xảy ra khi giải mã PDF.'}`, type: 'error' });
+      throw err;
+    }
+  };
+
   const onDrop = (e: React.DragEvent, action: ToolAction) => {
     e.preventDefault();
     setIsDragging(null);
@@ -1210,6 +1311,16 @@ export default function App() {
         setOrganizePdfExtraFiles(droppedPdfs.slice(1));
         setShowOrganizePdfModal(true);
       }
+      return;
+    }
+    if (action === 'UNLOCK_PDF') {
+      const droppedPdfs = (Array.from(e.dataTransfer.files) as File[]).filter(f => f.name.toLowerCase().endsWith('.pdf'));
+      if (droppedPdfs.length === 0 && e.dataTransfer.files.length > 0) {
+        setStatus({ message: '❌ Vui lòng chỉ kéo thả tệp định dạng .pdf.', type: 'error' });
+        return;
+      }
+      setUnlockPdfModalFiles(droppedPdfs);
+      setShowUnlockPdfModal(true);
       return;
     }
     if (action === 'SPLIT_PDF') {
@@ -1316,6 +1427,9 @@ export default function App() {
                   setOrganizePdfFile(null);
                   setOrganizePdfExtraFiles([]);
                   setShowOrganizePdfModal(true);
+                } else if (tool.id === 'UNLOCK_PDF') {
+                  setUnlockPdfModalFiles([]);
+                  setShowUnlockPdfModal(true);
                 } else if (tool.id === 'ROTATE_IMAGE') {
                   setRotateImageModalFiles([]);
                   setShowRotateImageModal(true);
@@ -1995,6 +2109,20 @@ export default function App() {
               setOrganizePdfExtraFiles([]);
             }}
             onExecuteOrganize={handleExecuteOrganizePdf}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Interactive Unlock / Decrypt PDF Modal */}
+      <AnimatePresence>
+        {showUnlockPdfModal && (
+          <PdfUnlockModal
+            initialFiles={unlockPdfModalFiles}
+            onClose={() => {
+              setShowUnlockPdfModal(false);
+              setUnlockPdfModalFiles([]);
+            }}
+            onExecuteUnlock={handleExecuteUnlockPdfs}
           />
         )}
       </AnimatePresence>

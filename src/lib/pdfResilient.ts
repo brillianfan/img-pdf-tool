@@ -1,5 +1,5 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import { PDFDocument, PDFPage } from 'pdf-lib';
+import { PDFDocument, PDFPage } from '@cantoo/pdf-lib';
 
 async function toArrayBuffer(fileOrBuffer: File | ArrayBuffer): Promise<ArrayBuffer> {
   return fileOrBuffer instanceof ArrayBuffer ? fileOrBuffer : await fileOrBuffer.arrayBuffer();
@@ -7,23 +7,111 @@ async function toArrayBuffer(fileOrBuffer: File | ArrayBuffer): Promise<ArrayBuf
 
 function isPasswordError(err: unknown): boolean {
   const anyErr = err as { name?: string; message?: string };
+  const msg = (anyErr?.message || '').toLowerCase();
   return (
     anyErr?.name === 'PasswordException' ||
-    (typeof anyErr?.message === 'string' && anyErr.message.toLowerCase().includes('password'))
+    msg.includes('password') ||
+    msg.includes('encrypted')
   );
 }
 
-async function openWithPdfJs(buffer: ArrayBuffer) {
+function isWrongPasswordMessage(err: unknown): boolean {
+  const msg = ((err as { message?: string })?.message || '').toLowerCase();
+  return msg.includes('password incorrect') || msg.includes('incorrect password');
+}
+
+async function openWithPdfJs(buffer: ArrayBuffer, password?: string) {
   try {
     const data = new Uint8Array(buffer.slice(0));
-    return await pdfjsLib.getDocument({ data }).promise;
+    return await pdfjsLib.getDocument({
+      data,
+      password: password || undefined,
+    }).promise;
   } catch (err) {
     if (isPasswordError(err)) {
+      if (password && password.length > 0) {
+        throw new Error('Mật khẩu mở tệp PDF không chính xác. Vui lòng kiểm tra lại.');
+      }
       throw new Error(
         'Tệp PDF được bảo vệ bằng mật khẩu mở tệp. Vui lòng gỡ mật khẩu trước khi xử lý.'
       );
     }
     throw err;
+  }
+}
+
+/**
+ * Tier 1 (Client-side 100% Vector Lossless): Load & decrypt via @cantoo/pdf-lib.
+ * Supports unencrypted PDFs, owner/permission-locked PDFs (empty user password),
+ * and user-password-protected PDFs (RC4-40/128, AES-128/256).
+ */
+async function tryVectorLoadWithCantoo(
+  buffer: ArrayBuffer,
+  password?: string
+): Promise<PDFDocument> {
+  let doc: PDFDocument;
+  if (password && password.length > 0) {
+    doc = await PDFDocument.load(buffer, { password });
+  } else {
+    try {
+      doc = await PDFDocument.load(buffer);
+    } catch (firstErr) {
+      if (isPasswordError(firstErr)) {
+        // Attempt empty user password (unlocks owner-locked / permission-restricted PDFs losslessly!)
+        doc = await PDFDocument.load(buffer, { password: '' });
+      } else {
+        throw firstErr;
+      }
+    }
+  }
+
+  // Force full Catalog/Pages tree validation
+  const pages = doc.getPages();
+  if (pages.length === 0) {
+    throw new Error('Không tìm thấy trang PDF hợp lệ.');
+  }
+  return doc;
+}
+
+/**
+ * Tier 2 (Server Vector Fallback via Ghostscript): Repairs malformed XRef / exotic encryption
+ * while keeping original vector text, fonts, and paths intact.
+ */
+async function tryServerVectorUnlock(
+  buffer: ArrayBuffer,
+  password?: string
+): Promise<PDFDocument | null> {
+  try {
+    const formData = new FormData();
+    formData.append('file', new Blob([buffer], { type: 'application/pdf' }), 'document.pdf');
+    if (password) {
+      formData.append('password', password);
+    }
+
+    const resp = await fetch('/api/unlock-pdf', {
+      method: 'POST',
+      body: formData,
+    });
+
+    if (resp.status === 401) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData.error || 'Mật khẩu mở tệp PDF không chính xác.');
+    }
+    if (!resp.ok) {
+      return null;
+    }
+
+    const unlockedBuf = await resp.arrayBuffer();
+    const doc = await PDFDocument.load(unlockedBuf);
+    if (doc.getPages().length > 0) {
+      return doc;
+    }
+    return null;
+  } catch (err: any) {
+    if (err?.message?.includes('Mật khẩu')) {
+      throw err;
+    }
+    return null;
   }
 }
 
@@ -85,16 +173,19 @@ async function renderPageToJpegBytes(
 }
 
 /**
- * Rebuilds the requested 0-based page indices (or all pages if null) into `outPdf` using pdfjs-dist.
- * Used transparently when pdf-lib cannot parse encrypted/non-standard Catalog or Page dictionaries.
+ * Tier 3 (Emergency Client-Side Fallback): Rebuilds pages via pdfjs-dist when both vector loaders fail.
  */
 async function rebuildPdfPagesIntoDoc(
   outPdf: PDFDocument,
   buffer: ArrayBuffer,
   requestedIndices: number[] | null,
-  onStatus?: (msg: string) => void
+  options?: {
+    password?: string;
+    dpi?: number;
+    onStatus?: (msg: string) => void;
+  }
 ): Promise<PDFPage[]> {
-  const pdf = await openWithPdfJs(buffer);
+  const pdf = await openWithPdfJs(buffer, options?.password);
   const totalPages = pdf.numPages;
   if (totalPages === 0) {
     return [];
@@ -110,7 +201,9 @@ async function rebuildPdfPagesIntoDoc(
   }
 
   const uniqueIndices = Array.from(new Set(targetIndices));
-  const { dpi, quality } = pickRenderDpi(uniqueIndices.length);
+  const fallbackPick = pickRenderDpi(uniqueIndices.length);
+  const dpi = options?.dpi ?? fallbackPick.dpi;
+  const quality = dpi >= 300 ? 0.92 : dpi >= 200 ? 0.88 : fallbackPick.quality;
 
   const embeddedCache = new Map<
     number,
@@ -119,8 +212,8 @@ async function rebuildPdfPagesIntoDoc(
 
   for (let i = 0; i < uniqueIndices.length; i++) {
     const idx = uniqueIndices[i];
-    onStatus?.(
-      `Đang giải mã / khôi phục cấu trúc PDF (${i + 1}/${uniqueIndices.length} trang)...`
+    options?.onStatus?.(
+      `Đang xử lý dự phòng (${i + 1}/${uniqueIndices.length} trang)...`
     );
     const { jpgBytes, widthPt, heightPt } = await renderPageToJpegBytes(
       pdf,
@@ -150,9 +243,7 @@ async function rebuildPdfPagesIntoDoc(
 }
 
 /**
- * Loads a PDFDocument cleanly, validating that its Catalog & Page tree are readable by pdf-lib.
- * If the PDF is encrypted (e.g. owner-locked) or malformed (causing `Expected instance of PDFDict, got undefined`),
- * it automatically decrypts/repairs it via pdfjs-dist into a fresh unencrypted PDFDocument.
+ * Loads a clean, unencrypted PDFDocument (vector-first: @cantoo/pdf-lib -> Ghostscript -> pdfjs-dist).
  */
 export async function loadResilientPdfDocument(
   fileOrBuffer: File | ArrayBuffer,
@@ -160,32 +251,28 @@ export async function loadResilientPdfDocument(
 ): Promise<PDFDocument> {
   const buffer = await toArrayBuffer(fileOrBuffer);
 
+  // Tier 1: @cantoo/pdf-lib (vector lossless, auto-decrypts owner-locked PDFs)
   try {
-    const doc = await PDFDocument.load(buffer, { ignoreEncryption: true });
-    if (!doc.isEncrypted) {
-      // Force PDFCatalog.Pages() and page tree validation immediately
-      const pages = doc.getPages();
-      if (pages.length > 0) {
-        return doc;
-      }
-    }
+    return await tryVectorLoadWithCantoo(buffer);
   } catch (err) {
-    console.warn('pdf-lib direct load failed, falling back to pdfjs-dist recovery:', err);
+    console.warn('@cantoo/pdf-lib load failed, trying vector server recovery:', err);
   }
 
+  // Tier 2: Ghostscript vector recovery (if backend available)
+  onStatus?.('Đang khôi phục cấu trúc vector PDF...');
+  const gsDoc = await tryServerVectorUnlock(buffer);
+  if (gsDoc) {
+    return gsDoc;
+  }
+
+  // Tier 3: Client-side pdfjs-dist fallback
   const rebuilt = await PDFDocument.create();
-  await rebuildPdfPagesIntoDoc(rebuilt, buffer, null, onStatus);
+  await rebuildPdfPagesIntoDoc(rebuilt, buffer, null, { onStatus });
   return rebuilt;
 }
 
 /**
- * Copies pages (0-based indices, or null for all pages) from `fileOrBuffer` into `outPdf`.
- * Note: for pdf-lib fast path, returned pages are NOT yet added to `outPdf`; for fallback path,
- * `rebuildPdfPagesIntoDoc` already adds them to `outPdf`? Wait — caller needs consistent behavior!
- * Therefore, this helper ALWAYS returns pages ready to add (for fallback, we build into a tiny temp
- * doc and copy from that clean temp doc into `outPdf`, OR have a helper that appends directly!).
- *
- * Returning pages NOT yet added to `outPdf` keeps 100% parity with `outPdf.copyPages(srcDoc, indices)`.
+ * Copies 0-based page indices (or null for all pages) into `outPdf` with 100% vector preservation first.
  */
 export async function copyPagesResilient(
   outPdf: PDFDocument,
@@ -199,28 +286,174 @@ export async function copyPagesResilient(
 
   const buffer = await toArrayBuffer(fileOrBuffer);
 
-  try {
-    const srcDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
-    if (!srcDoc.isEncrypted) {
-      const count = srcDoc.getPages().length;
-      if (count > 0) {
-        const validIndices =
-          requestedIndices === null
-            ? Array.from({ length: count }, (_, i) => i)
-            : requestedIndices.filter((i) => i >= 0 && i < count);
+  const copyFromValidDoc = async (srcDoc: PDFDocument): Promise<PDFPage[]> => {
+    const count = srcDoc.getPages().length;
+    if (count === 0) throw new Error('Empty document');
+    const validIndices =
+      requestedIndices === null
+        ? Array.from({ length: count }, (_, i) => i)
+        : requestedIndices.filter((i) => i >= 0 && i < count);
+    if (validIndices.length === 0) return [];
+    return await outPdf.copyPages(srcDoc, validIndices);
+  };
 
-        if (validIndices.length === 0) return [];
-        return await outPdf.copyPages(srcDoc, validIndices);
-      }
-    }
+  // Tier 1: @cantoo/pdf-lib (vector lossless)
+  try {
+    const srcDoc = await tryVectorLoadWithCantoo(buffer);
+    return await copyFromValidDoc(srcDoc);
   } catch (err) {
-    console.warn('pdf-lib copyPages failed, falling back to pdfjs-dist recovery:', err);
+    console.warn('@cantoo/pdf-lib copyPages failed, trying vector server recovery:', err);
   }
 
-  // Fallback: rebuild only the needed pages into a clean temporary PDFDocument, then copy cleanly into outPdf
+  // Tier 2: Ghostscript vector recovery
+  onStatus?.('Đang giải mã / khôi phục vector PDF...');
+  const gsDoc = await tryServerVectorUnlock(buffer);
+  if (gsDoc) {
+    try {
+      return await copyFromValidDoc(gsDoc);
+    } catch (err) {
+      console.warn('Ghostscript copyPages failed, falling back to pdfjs-dist:', err);
+    }
+  }
+
+  // Tier 3: Client-side pdfjs-dist fallback
   const tempDoc = await PDFDocument.create();
-  await rebuildPdfPagesIntoDoc(tempDoc, buffer, requestedIndices, onStatus);
+  await rebuildPdfPagesIntoDoc(tempDoc, buffer, requestedIndices, { onStatus });
   const count = tempDoc.getPageCount();
   if (count === 0) return [];
   return await outPdf.copyPages(tempDoc, tempDoc.getPageIndices());
+}
+
+export type PdfLockStatus = 'unlocked' | 'owner_locked' | 'needs_password';
+
+export interface PdfLockInfo {
+  status: PdfLockStatus;
+  pageCount?: number;
+}
+
+export async function inspectPdfLockStatus(file: File): Promise<PdfLockInfo> {
+  const buffer = await file.arrayBuffer();
+
+  // Check if unencrypted via @cantoo/pdf-lib
+  try {
+    const doc = await PDFDocument.load(buffer);
+    const pages = doc.getPages();
+    if (pages.length > 0 && !doc.isEncrypted) {
+      return { status: 'unlocked', pageCount: pages.length };
+    }
+  } catch (err) {
+    // Check if owner-locked (empty user password works)
+    if (isPasswordError(err)) {
+      try {
+        const ownerDoc = await PDFDocument.load(buffer, { password: '' });
+        const pages = ownerDoc.getPages();
+        if (pages.length > 0) {
+          return { status: 'owner_locked', pageCount: pages.length };
+        }
+      } catch {
+        // Needs user password or unsupported crypt filter; confirm with pdfjs-dist
+      }
+    }
+  }
+
+  try {
+    const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer.slice(0)) }).promise;
+    return { status: 'owner_locked', pageCount: pdf.numPages };
+  } catch (err) {
+    if (isPasswordError(err)) {
+      return { status: 'needs_password' };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Unlocks / decrypts a PDF while preserving original vector text, fonts, paths & metadata.
+ * Tier 1: @cantoo/pdf-lib (100% client-side vector lossless)
+ * Tier 2: Ghostscript /api/unlock-pdf (server vector fallback)
+ * Tier 3: pdfjs-dist raster rebuild (only if both vector engines cannot process the file)
+ */
+export async function unlockPdfFile(
+  file: File,
+  options?: {
+    password?: string;
+    dpi?: number;
+    onStatus?: (msg: string) => void;
+  }
+): Promise<{ bytes: Uint8Array; method: 'vector' | 'raster'; pageCount: number }> {
+  const buffer = await file.arrayBuffer();
+  const password = options?.password;
+
+  // Tier 1: Client-side 100% vector unlock via @cantoo/pdf-lib
+  try {
+    options?.onStatus?.(`Đang giải mã vector: ${file.name}...`);
+    const srcDoc = await tryVectorLoadWithCantoo(buffer, password);
+    const pageIndices = srcDoc.getPageIndices();
+    const pageCount = pageIndices.length;
+
+    // Copy pages into a brand-new PDFDocument so /Encrypt trailer & restrictions are completely removed
+    // while keeping 100% vector text, fonts, paths, and links intact.
+    const outPdf = await PDFDocument.create();
+    const copied = await outPdf.copyPages(srcDoc, pageIndices);
+    copied.forEach((p) => outPdf.addPage(p));
+
+    // Preserve document metadata cleanly
+    try {
+      const title = srcDoc.getTitle();
+      const author = srcDoc.getAuthor();
+      const subject = srcDoc.getSubject();
+      if (title) outPdf.setTitle(title);
+      if (author) outPdf.setAuthor(author);
+      if (subject) outPdf.setSubject(subject);
+    } catch {
+      // Ignore optional metadata errors
+    }
+
+    const bytes = await outPdf.save();
+    return { bytes, method: 'vector', pageCount };
+  } catch (err: any) {
+    if (isWrongPasswordMessage(err)) {
+      throw new Error(`Mật khẩu mở tệp "${file.name}" không chính xác.`);
+    }
+    if (!password && isPasswordError(err)) {
+      // Could genuinely require a user password; verify before falling back
+      try {
+        await openWithPdfJs(buffer);
+      } catch (pwErr) {
+        throw pwErr;
+      }
+    }
+    console.warn(`Tier 1 vector unlock failed for ${file.name}, trying Ghostscript vector:`, err);
+  }
+
+  // Tier 2: Ghostscript vector unlock on server
+  try {
+    options?.onStatus?.(`Đang giải mã vector (chế độ nâng cao): ${file.name}...`);
+    const gsDoc = await tryServerVectorUnlock(buffer, password);
+    if (gsDoc) {
+      const bytes = await gsDoc.save();
+      return { bytes, method: 'vector', pageCount: gsDoc.getPageCount() };
+    }
+  } catch (err: any) {
+    if (err?.message?.includes('Mật khẩu')) {
+      throw err;
+    }
+    console.warn(`Tier 2 Ghostscript unlock failed for ${file.name}, trying raster fallback:`, err);
+  }
+
+  // Tier 3: Emergency client-side raster fallback via pdfjs-dist
+  options?.onStatus?.(`Đang giải mã dự phòng: ${file.name}...`);
+  const outPdf = await PDFDocument.create();
+  const pages = await rebuildPdfPagesIntoDoc(outPdf, buffer, null, {
+    password,
+    dpi: options?.dpi ?? 200,
+    onStatus: options?.onStatus,
+  });
+
+  if (pages.length === 0) {
+    throw new Error(`Tệp "${file.name}" không có trang nào.`);
+  }
+
+  const bytes = await outPdf.save();
+  return { bytes, method: 'raster', pageCount: pages.length };
 }
