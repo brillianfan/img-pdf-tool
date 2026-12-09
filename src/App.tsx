@@ -42,6 +42,7 @@ import { PdfSplitModal } from './components/PdfSplitModal';
 import { ImageRotateModal } from './components/ImageRotateModal';
 import { PdfOrganizeModal, OrganizePdfExecuteItem } from './components/PdfOrganizeModal';
 import { rotateImagePreserveOriginal } from './lib/imageRotate';
+import { loadResilientPdfDocument, copyPagesResilient } from './lib/pdfResilient';
 // Removed AIOCRTool as per user request to use Iframe instead
 
 // Set up PDF.js worker using unpkg for better reliability with .mjs files
@@ -773,8 +774,9 @@ export default function App() {
           for (let i = 0; i < targetFiles.length; i++) {
             const file = targetFiles[i];
             setStatus({ message: `Đang gộp PDF: ${i + 1}/${targetFiles.length}...`, type: 'loading' });
-            const pdf = await PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: true });
-            const copiedPages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
+            const copiedPages = await copyPagesResilient(mergedPdf, file, null, (msg) =>
+              setStatus({ message: `${file.name}: ${msg}`, type: 'loading' })
+            );
             copiedPages.forEach((page) => mergedPdf.addPage(page));
           }
           downloadBlob(new Blob([await mergedPdf.save()], { type: 'application/pdf' }), 'merged.pdf');
@@ -785,10 +787,17 @@ export default function App() {
         case 'SPLIT_PDF': {
           const zip = new JSZip();
           for (const file of processedFiles) {
-            const pdf = await PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: true });
+            const pdf = await loadResilientPdfDocument(file, (msg) =>
+              setStatus({ message: `${file.name}: ${msg}`, type: 'loading' })
+            );
             for (let i = 0; i < pdf.getPageCount(); i++) {
               const newPdf = await PDFDocument.create();
-              const [page] = await newPdf.copyPages(pdf, [i]);
+              let page;
+              try {
+                [page] = await newPdf.copyPages(pdf, [i]);
+              } catch {
+                [page] = await copyPagesResilient(newPdf, file, [i]);
+              }
               newPdf.addPage(page);
               zip.file(`${file.name.replace(/\.pdf$/i, '')}_page_${i+1}.pdf`, await newPdf.save());
             }
@@ -919,8 +928,9 @@ export default function App() {
   ) => {
     setStatus({ message: `Đang chuẩn bị tách tệp: ${file.name}...`, type: 'loading' });
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const pdfDoc = await PDFDocument.load(arrayBuffer, { ignoreEncryption: true });
+      const pdfDoc = await loadResilientPdfDocument(file, (msg) =>
+        setStatus({ message: msg, type: 'loading' })
+      );
       const totalPages = pdfDoc.getPageCount();
       const baseName = file.name.replace(/\.pdf$/i, '');
 
@@ -930,7 +940,12 @@ export default function App() {
         for (let i = 0; i < totalPages; i++) {
           setStatus({ message: `Đang trích xuất trang ${i + 1}/${totalPages}...`, type: 'loading' });
           const newPdf = await PDFDocument.create();
-          const [page] = await newPdf.copyPages(pdfDoc, [i]);
+          let page;
+          try {
+            [page] = await newPdf.copyPages(pdfDoc, [i]);
+          } catch {
+            [page] = await copyPagesResilient(newPdf, file, [i]);
+          }
           newPdf.addPage(page);
           const pdfBytes = await newPdf.save();
           const pageStr = (i + 1).toString().padStart(padding, '0');
@@ -967,7 +982,12 @@ export default function App() {
 
         if (parts.length === 1) {
           const subDoc = await PDFDocument.create();
-          const copiedPages = await subDoc.copyPages(pdfDoc, pdfDoc.getPageIndices());
+          let copiedPages;
+          try {
+            copiedPages = await subDoc.copyPages(pdfDoc, pdfDoc.getPageIndices());
+          } catch {
+            copiedPages = await copyPagesResilient(subDoc, file, null);
+          }
           copiedPages.forEach(p => subDoc.addPage(p));
           const pdfBytes = await subDoc.save();
           downloadBlob(new Blob([pdfBytes], { type: 'application/pdf' }), `${baseName}_part1.pdf`);
@@ -982,7 +1002,12 @@ export default function App() {
             for (let p = part.startPage - 1; p <= part.endPage - 1; p++) {
               pageIndices.push(p);
             }
-            const copiedPages = await subDoc.copyPages(pdfDoc, pageIndices);
+            let copiedPages;
+            try {
+              copiedPages = await subDoc.copyPages(pdfDoc, pageIndices);
+            } catch {
+              copiedPages = await copyPagesResilient(subDoc, file, pageIndices);
+            }
             copiedPages.forEach(p => subDoc.addPage(p));
             const pdfBytes = await subDoc.save();
             const partFileName = `${baseName}_part_${part.partIndex}_pages_${part.startPage}-${part.endPage}.pdf`;
@@ -1118,9 +1143,9 @@ export default function App() {
         if (!srcFile) {
           throw new Error('Không tìm thấy tệp PDF nguồn để xuất.');
         }
-        const buf = await srcFile.arrayBuffer();
-        const srcDoc = await PDFDocument.load(buf, { ignoreEncryption: true });
-        const copied = await outPdf.copyPages(srcDoc, indices);
+        const copied = await copyPagesResilient(outPdf, srcFile, indices, (msg) =>
+          setStatus({ message: msg, type: 'loading' })
+        );
         copiedBySource.set(sourceFileId, copied);
       }
 
