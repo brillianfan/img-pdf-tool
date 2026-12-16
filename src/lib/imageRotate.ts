@@ -423,3 +423,172 @@ export async function rotateImagePreserveOriginal(file: File, rawAngle: number):
     decoded.cleanup();
   }
 }
+
+async function getJpegExifInfo(blob: Blob): Promise<{ dpi: number | null; orientation: number }> {
+  try {
+    const dataUrl = await blobToDataUrl(blob);
+    const exifObj = piexif.load(dataUrl);
+    let dpi: number | null = null;
+    let orientation = 1;
+    if (exifObj['0th']) {
+      const rawOrient = exifObj['0th'][piexif.ImageIFD.Orientation];
+      if (typeof rawOrient === 'number' && rawOrient >= 1 && rawOrient <= 8) {
+        orientation = rawOrient;
+      }
+      const xRes = exifObj['0th'][piexif.ImageIFD.XResolution];
+      const resUnit = exifObj['0th'][piexif.ImageIFD.ResolutionUnit];
+      if (Array.isArray(xRes) && xRes.length === 2 && xRes[1] > 0) {
+        const val = xRes[0] / xRes[1];
+        if (resUnit === 3) {
+          dpi = Math.round(val * 2.54);
+        } else if (val > 0) {
+          dpi = Math.round(val);
+        }
+      }
+    }
+    return { dpi, orientation };
+  } catch {
+    return { dpi: null, orientation: 1 };
+  }
+}
+
+export async function extractImageDpi(blob: Blob): Promise<number | null> {
+  try {
+    const buf = await blob.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    if (u8.length >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) {
+      return extractPngDpi(buf);
+    }
+    if (u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8) {
+      const jfifDpi = extractJpegJfifDpi(buf);
+      const exif = await getJpegExifInfo(blob);
+      return exif.dpi || jfifDpi;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function renderImageToLosslessPngBuffer(blob: Blob): Promise<ArrayBuffer> {
+  const decoded = await decodeImageSource(blob);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = decoded.width;
+    canvas.height = decoded.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Không thể khởi tạo Canvas.');
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(decoded.source, 0, 0, decoded.width, decoded.height);
+    const pngBlob = await encodeCanvas(canvas, 'image/png');
+    return await pngBlob.arrayBuffer();
+  } finally {
+    decoded.cleanup();
+  }
+}
+
+export interface OriginalPdfImagePayload {
+  bytes: ArrayBuffer;
+  format: 'jpg' | 'png';
+  dpi: number;
+  rotationDegrees: number;
+}
+
+/**
+ * Prepares an image for PDF embedding while preserving 100% original quality:
+ * - Native JPG/PNG bytes are embedded directly with zero re-compression.
+ * - EXIF orientation is preserved via PDF page rotation so raw JPEG bytes stay untouched.
+ * - Other image formats (WebP, BMP, GIF, etc.) are converted losslessly to PNG at native 1:1 pixels.
+ */
+export async function prepareOriginalImageForPdf(file: File): Promise<OriginalPdfImagePayload> {
+  const rawBuffer = await file.arrayBuffer();
+  const u8 = new Uint8Array(rawBuffer);
+  const isJpeg = u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8;
+  const isPng =
+    u8.length >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
+
+  const detectedDpi = await extractImageDpi(file);
+  const dpi = detectedDpi && detectedDpi >= 36 && detectedDpi <= 2400 ? detectedDpi : 72;
+
+  if (isJpeg) {
+    const { orientation } = await getJpegExifInfo(file);
+    if (orientation === 1) {
+      return { bytes: rawBuffer, format: 'jpg', dpi, rotationDegrees: 0 };
+    }
+    if (orientation === 3) {
+      return { bytes: rawBuffer, format: 'jpg', dpi, rotationDegrees: 180 };
+    }
+    if (orientation === 6) {
+      return { bytes: rawBuffer, format: 'jpg', dpi, rotationDegrees: 90 };
+    }
+    if (orientation === 8) {
+      return { bytes: rawBuffer, format: 'jpg', dpi, rotationDegrees: 270 };
+    }
+    // Mirrored EXIF orientation (2, 4, 5, 7): normalize upright losslessly
+    const pngBuf = await renderImageToLosslessPngBuffer(file);
+    return { bytes: pngBuf, format: 'png', dpi, rotationDegrees: 0 };
+  }
+
+  if (isPng) {
+    return { bytes: rawBuffer, format: 'png', dpi, rotationDegrees: 0 };
+  }
+
+  // Other formats (WebP, BMP, GIF, AVIF...): embed as lossless PNG at exact native resolution
+  const pngBuf = await renderImageToLosslessPngBuffer(file);
+  return { bytes: pngBuf, format: 'png', dpi, rotationDegrees: 0 };
+}
+
+/**
+ * Converts an image between JPG and PNG while preserving original pixel dimensions,
+ * original DPI metadata, and maximum/lossless quality.
+ */
+export async function convertImagePreserveOriginal(
+  file: File,
+  targetFormat: 'jpg' | 'png'
+): Promise<Blob> {
+  const rawBuffer = await file.arrayBuffer();
+  const u8 = new Uint8Array(rawBuffer);
+  const isJpeg = u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8;
+  const isPng =
+    u8.length >= 4 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
+
+  // Already in the requested format -> return untouched original bytes
+  if (targetFormat === 'png' && isPng) {
+    return file;
+  }
+  if (targetFormat === 'jpg' && isJpeg) {
+    return file;
+  }
+
+  const origDpi = await extractImageDpi(file);
+  const decoded = await decodeImageSource(file);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = decoded.width;
+    canvas.height = decoded.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Không thể khởi tạo Canvas.');
+    ctx.imageSmoothingEnabled = false;
+
+    if (targetFormat === 'jpg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(decoded.source, 0, 0, decoded.width, decoded.height);
+      let outBlob = await encodeCanvas(canvas, 'image/jpeg', 0.96);
+      if (origDpi && origDpi > 0) {
+        outBlob = await changeDpiInJpeg(outBlob, origDpi);
+      }
+      return outBlob;
+    } else {
+      ctx.drawImage(decoded.source, 0, 0, decoded.width, decoded.height);
+      let outBlob = await encodeCanvas(canvas, 'image/png');
+      if (origDpi && origDpi > 0) {
+        outBlob = await changeDpiInPng(outBlob, origDpi);
+      }
+      return outBlob;
+    }
+  } finally {
+    decoded.cleanup();
+  }
+}
+

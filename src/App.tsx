@@ -30,7 +30,8 @@ import {
   GripVertical,
   Facebook,
   Layers,
-  Unlock
+  Unlock,
+  ShieldCheck
 } from 'lucide-react';
 import { motion, AnimatePresence, Reorder } from 'motion/react';
 import * as pdfjsLib from 'pdfjs-dist';
@@ -43,7 +44,12 @@ import { PdfSplitModal } from './components/PdfSplitModal';
 import { ImageRotateModal } from './components/ImageRotateModal';
 import { PdfOrganizeModal, OrganizePdfExecuteItem } from './components/PdfOrganizeModal';
 import { PdfUnlockModal, UnlockPdfExecuteItem } from './components/PdfUnlockModal';
-import { rotateImagePreserveOriginal } from './lib/imageRotate';
+import {
+  rotateImagePreserveOriginal,
+  prepareOriginalImageForPdf,
+  convertImagePreserveOriginal,
+  renderImageToLosslessPngBuffer,
+} from './lib/imageRotate';
 import { loadResilientPdfDocument, copyPagesResilient, unlockPdfFile } from './lib/pdfResilient';
 // Removed AIOCRTool as per user request to use Iframe instead
 
@@ -82,15 +88,15 @@ const TOOLS: Tool[] = [
     id: 'IMG_TO_PDF', 
     title: 'Ảnh sang PDF', 
     icon: <FileText className="w-10 h-10 text-slate-700" />, 
-    description: 'Chuyển đổi và nén ảnh sang định dạng PDF',
+    description: 'Chuyển đổi, nén ảnh hoặc giữ nguyên chất lượng ảnh gốc sang định dạng PDF',
     accept: 'image/*,.heic,.heif,.jfif',
     multiple: true
   },
   { 
     id: 'PDF_TO_IMG', 
-    title: 'PDF sang Ảnh (JPG)', 
+    title: 'PDF sang Ảnh (JPG/PNG)', 
     icon: <ImageIcon className="w-10 h-10 text-slate-700" />, 
-    description: 'Tách các trang PDF thành các file ảnh (tải về file ZIP)',
+    description: 'Tách các trang PDF thành ảnh JPG hoặc PNG giữ nguyên chất lượng gốc (tải về file ZIP)',
     accept: '.pdf',
     multiple: true
   },
@@ -106,7 +112,7 @@ const TOOLS: Tool[] = [
     id: 'CONVERT_IMAGE', 
     title: 'Đổi định dạng Ảnh (JPG/PNG)', 
     icon: <ImageIcon className="w-10 h-10 text-slate-700" />, 
-    description: 'Chuyển đổi qua lại giữa JPG và PNG',
+    description: 'Chuyển đổi qua lại giữa JPG và PNG (hỗ trợ giữ nguyên chất lượng gốc)',
     accept: 'image/*,.heic,.heif,.jfif',
     multiple: true
   },
@@ -389,6 +395,7 @@ export default function App() {
     customPages?: string;
     quality: number;
     dpi: number;
+    preserveOriginal?: boolean;
     type: 'text' | 'select' | 'reorder' | 'settings' | 'rotate';
     options?: { label: string; value: string }[];
   } | null>(null);
@@ -424,10 +431,10 @@ export default function App() {
     setToolInput({ ...toolInput, files: current });
   };
 
-  const convertHeicToJpg = async (file: File): Promise<File> => {
+  const convertHeicToJpg = async (file: File, preserveOriginal: boolean = false): Promise<File> => {
     if (file.name.toLowerCase().endsWith('.heic') || file.name.toLowerCase().endsWith('.heif')) {
       setStatus({ message: `Đang chuyển đổi HEIC: ${file.name}...`, type: 'loading' });
-      const blob = await heic2any({ blob: file, toType: 'image/jpeg', quality: 0.8 });
+      const blob = await heic2any({ blob: file, toType: 'image/jpeg', quality: preserveOriginal ? 0.96 : 0.8 });
       const resultBlob = Array.isArray(blob) ? blob[0] : blob;
       return new File([resultBlob], file.name.replace(/\.(heic|heif)$/i, '.jpg'), { type: 'image/jpeg' });
     }
@@ -475,6 +482,10 @@ export default function App() {
 
         canvas.width = img.width;
         canvas.height = img.height;
+        if (format === 'image/jpeg') {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
         ctx.drawImage(img, 0, 0);
         
         canvas.toBlob(
@@ -504,6 +515,7 @@ export default function App() {
       value?: string; 
       quality?: number; 
       dpi?: number; 
+      preserveOriginal?: boolean;
       rotateAngle?: number; 
       rotateScope?: 'all' | 'odd' | 'even' | 'custom'; 
       customPages?: string; 
@@ -551,6 +563,7 @@ export default function App() {
           files: filesArray,
           quality: globalQuality,
           dpi: globalDpi,
+          preserveOriginal: false,
           value: action === 'CONVERT_IMAGE' ? 'jpg' : (action === 'CHANGE_DPI' ? '300' : ''),
           type: 'settings',
           options: action === 'CONVERT_IMAGE' ? [
@@ -582,6 +595,7 @@ export default function App() {
     const currentQuality = overrideValues?.quality ?? toolInput?.quality ?? globalQuality;
     const currentDpi = overrideValues?.dpi ?? toolInput?.dpi ?? globalDpi;
     const currentValue = overrideValues?.value ?? toolInput?.value ?? '';
+    const currentPreserveOriginal = overrideValues?.preserveOriginal ?? toolInput?.preserveOriginal ?? false;
 
     // If coming from modal, close it now so status is visible and process starts
     setToolInput(null);
@@ -610,13 +624,14 @@ export default function App() {
     setStatus({ message: 'Đang chuẩn bị...', type: 'loading' });
 
     try {
-      const processedFiles = await Promise.all(filesArray.map(f => convertHeicToJpg(f)));
+      const processedFiles = await Promise.all(filesArray.map(f => convertHeicToJpg(f, currentPreserveOriginal)));
       
       setStatus({ message: 'Đang khởi tạo trình xử lý...', type: 'loading' });
 
       switch (action) {
         case 'PDF_TO_IMG': {
           const zip = new JSZip();
+          const outExt = currentPreserveOriginal ? 'png' : 'jpg';
           for (let f = 0; f < processedFiles.length; f++) {
             const file = processedFiles[f];
             const arrayBuffer = await file.arrayBuffer();
@@ -628,26 +643,45 @@ export default function App() {
             
             for (let i = 1; i <= numPages; i++) {
               const page = await pdf.getPage(i);
-              const viewport = page.getViewport({ scale: currentDpi / 72 }); 
+              const baseVp = page.getViewport({ scale: 1 });
+              let scale = currentDpi / 72;
+              const maxPixels = 64_000_000;
+              if (baseVp.width * scale * baseVp.height * scale > maxPixels) {
+                scale = Math.sqrt(maxPixels / Math.max(1, baseVp.width * baseVp.height));
+              }
+              const viewport = page.getViewport({ scale });
               const canvas = document.createElement('canvas');
               const context = canvas.getContext('2d');
               if (!context) continue;
-              canvas.height = viewport.height;
-              canvas.width = viewport.width;
+              canvas.height = Math.max(1, Math.round(viewport.height));
+              canvas.width = Math.max(1, Math.round(viewport.width));
+              context.fillStyle = '#ffffff';
+              context.fillRect(0, 0, canvas.width, canvas.height);
               await page.render({ canvasContext: context, viewport: viewport } as any).promise;
               
-              const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', currentQuality / 100));
+              const blob = await new Promise<Blob | null>(resolve =>
+                currentPreserveOriginal
+                  ? canvas.toBlob(resolve, 'image/png')
+                  : canvas.toBlob(resolve, 'image/jpeg', currentQuality / 100)
+              );
+              canvas.width = 0;
+              canvas.height = 0;
               if (blob) {
                 const dpiBlob = await changeDpi(blob, currentDpi);
                 const pageNum = i.toString().padStart(padding, '0');
-                fileFolder?.file(`page_${pageNum}.jpg`, await dpiBlob.arrayBuffer());
+                fileFolder?.file(`page_${pageNum}.${outExt}`, await dpiBlob.arrayBuffer());
               }
               setStatus({ message: `Đang xử lý PDF ${f + 1}/${processedFiles.length}: ${i}/${numPages} trang...`, type: 'loading' });
             }
           }
           const content = await zip.generateAsync({ type: 'blob' });
           downloadBlob(content, processedFiles.length > 1 ? 'converted_pdfs_images.zip' : `${processedFiles[0].name.replace(/\.pdf$/i, '')}_images.zip`);
-          setStatus({ message: '✅ Đã tách trang thành công!', type: 'success' });
+          setStatus({
+            message: currentPreserveOriginal
+              ? '✅ Đã tách trang PDF sang ảnh PNG giữ nguyên chất lượng gốc!'
+              : '✅ Đã tách trang thành công!',
+            type: 'success',
+          });
           break;
         }
 
@@ -655,29 +689,61 @@ export default function App() {
           const pdfDoc = await PDFDocument.create();
           for (let i = 0; i < processedFiles.length; i++) {
             const file = processedFiles[i];
-            setStatus({ message: `Đang nén và gộp ảnh: ${i + 1}/${processedFiles.length}...`, type: 'loading' });
-            try {
-              const compressedBlob = await compressImage(file, currentQuality, currentDpi);
-              const arrayBuffer = await compressedBlob.arrayBuffer();
-              const image = await pdfDoc.embedJpg(arrayBuffer);
-              const scale = 72 / currentDpi;
+            setStatus({
+              message: currentPreserveOriginal
+                ? `Đang nhúng ảnh gốc vào PDF: ${i + 1}/${processedFiles.length}...`
+                : `Đang nén và gộp ảnh: ${i + 1}/${processedFiles.length}...`,
+              type: 'loading',
+            });
+            if (currentPreserveOriginal) {
+              const payload = await prepareOriginalImageForPdf(file);
+              let image;
+              try {
+                image = payload.format === 'png'
+                  ? await pdfDoc.embedPng(payload.bytes)
+                  : await pdfDoc.embedJpg(payload.bytes);
+              } catch {
+                // Fallback to lossless PNG if exotic JPEG/PNG encoding is unsupported directly
+                const fallbackPng = await renderImageToLosslessPngBuffer(file);
+                image = await pdfDoc.embedPng(fallbackPng);
+              }
+              const scale = 72 / payload.dpi;
               const width = image.width * scale;
               const height = image.height * scale;
               const page = pdfDoc.addPage([width, height]);
               page.drawImage(image, { x: 0, y: 0, width, height });
-            } catch (err) {
-              const arrayBuffer = await file.arrayBuffer();
-              let image = file.type === 'image/png' ? await pdfDoc.embedPng(arrayBuffer) : await pdfDoc.embedJpg(arrayBuffer);
-              const scale = 72 / currentDpi;
-              const width = image.width * scale;
-              const height = image.height * scale;
-              const page = pdfDoc.addPage([width, height]);
-              page.drawImage(image, { x: 0, y: 0, width, height });
+              if (payload.rotationDegrees !== 0) {
+                page.setRotation(degrees(payload.rotationDegrees));
+              }
+            } else {
+              try {
+                const compressedBlob = await compressImage(file, currentQuality, currentDpi);
+                const arrayBuffer = await compressedBlob.arrayBuffer();
+                const image = await pdfDoc.embedJpg(arrayBuffer);
+                const scale = 72 / currentDpi;
+                const width = image.width * scale;
+                const height = image.height * scale;
+                const page = pdfDoc.addPage([width, height]);
+                page.drawImage(image, { x: 0, y: 0, width, height });
+              } catch (err) {
+                const arrayBuffer = await file.arrayBuffer();
+                let image = file.type === 'image/png' ? await pdfDoc.embedPng(arrayBuffer) : await pdfDoc.embedJpg(arrayBuffer);
+                const scale = 72 / currentDpi;
+                const width = image.width * scale;
+                const height = image.height * scale;
+                const page = pdfDoc.addPage([width, height]);
+                page.drawImage(image, { x: 0, y: 0, width, height });
+              }
             }
           }
           const pdfBytes = await pdfDoc.save();
           downloadBlob(new Blob([pdfBytes], { type: 'application/pdf' }), 'converted.pdf');
-          setStatus({ message: '✅ Đã tạo PDF thành công!', type: 'success' });
+          setStatus({
+            message: currentPreserveOriginal
+              ? '✅ Đã tạo PDF thành công (giữ nguyên chất lượng ảnh gốc)!'
+              : '✅ Đã tạo PDF thành công!',
+            type: 'success',
+          });
           break;
         }
 
@@ -725,23 +791,35 @@ export default function App() {
         }
 
         case 'CONVERT_IMAGE': {
-          const format = currentValue || 'jpg';
-          const targetFormat = format.toLowerCase() === 'jpg' ? 'jpeg' : 'png';
+          const format = (currentValue || 'jpg').toLowerCase() === 'png' ? 'png' : 'jpg';
+          const targetFormat = format === 'jpg' ? 'jpeg' : 'png';
           if (processedFiles.length > 1) {
             const zip = new JSZip();
             for (let i = 0; i < processedFiles.length; i++) {
               const file = processedFiles[i];
+              setStatus({ message: `Đang chuyển đổi ảnh ${i + 1}/${processedFiles.length}: ${file.name}...`, type: 'loading' });
               try {
-                const convertedBlob = await compressImage(file, currentQuality, currentDpi, `image/${targetFormat}`);
+                const convertedBlob = currentPreserveOriginal
+                  ? await convertImagePreserveOriginal(file, format)
+                  : await compressImage(file, currentQuality, currentDpi, `image/${targetFormat}`);
                 zip.file(file.name.replace(/\.[^/.]+$/, "") + (format === 'jpg' ? '.jpg' : '.png'), await convertedBlob.arrayBuffer());
               } catch (err) { zip.file(file.name, await file.arrayBuffer()); }
             }
             downloadBlob(await zip.generateAsync({ type: 'blob' }), 'converted_images.zip');
           } else {
-            const convertedBlob = await compressImage(processedFiles[0], currentQuality, currentDpi, `image/${targetFormat}`);
-            downloadBlob(convertedBlob, `converted.${format}`);
+            const singleFile = processedFiles[0];
+            const convertedBlob = currentPreserveOriginal
+              ? await convertImagePreserveOriginal(singleFile, format)
+              : await compressImage(singleFile, currentQuality, currentDpi, `image/${targetFormat}`);
+            const outName = `${singleFile.name.replace(/\.[^/.]+$/, '')}.${format}`;
+            downloadBlob(convertedBlob, outName);
           }
-          setStatus({ message: '✅ Đã chuyển đổi ảnh thành công!', type: 'success' });
+          setStatus({
+            message: currentPreserveOriginal
+              ? '✅ Đã chuyển đổi ảnh thành công (giữ nguyên chất lượng gốc)!'
+              : '✅ Đã chuyển đổi ảnh thành công!',
+            type: 'success',
+          });
           break;
         }
 
@@ -754,22 +832,36 @@ export default function App() {
               const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
               const pdfDoc = await PDFDocument.create();
               for (let i = 1; i <= pdf.numPages; i++) {
+                setStatus({ message: `Đang cập nhật DPI PDF ${f + 1}/${processedFiles.length}: trang ${i}/${pdf.numPages}...`, type: 'loading' });
                 const page = await pdf.getPage(i);
                 const viewport = page.getViewport({ scale: targetDpi / 72 }); 
                 const canvas = document.createElement('canvas');
                 const context = canvas.getContext('2d');
                 if (!context) continue;
-                canvas.height = viewport.height;
-                canvas.width = viewport.width;
+                canvas.height = Math.max(1, Math.round(viewport.height));
+                canvas.width = Math.max(1, Math.round(viewport.width));
+                context.fillStyle = '#ffffff';
+                context.fillRect(0, 0, canvas.width, canvas.height);
                 await page.render({ canvasContext: context, viewport: viewport } as any).promise;
-                const quality = targetDpi >= 300 ? 0.76 : 0.86;
-                const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
-                if (blob) {
-                  const image = await pdfDoc.embedJpg(await (await changeDpi(blob, targetDpi)).arrayBuffer());
-                  const orig = page.getViewport({ scale: 1 });
-                  const newPage = pdfDoc.addPage([orig.width, orig.height]);
-                  newPage.drawImage(image, { x: 0, y: 0, width: orig.width, height: orig.height });
+                const orig = page.getViewport({ scale: 1 });
+                if (currentPreserveOriginal) {
+                  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+                  if (blob) {
+                    const image = await pdfDoc.embedPng(await (await changeDpi(blob, targetDpi)).arrayBuffer());
+                    const newPage = pdfDoc.addPage([orig.width, orig.height]);
+                    newPage.drawImage(image, { x: 0, y: 0, width: orig.width, height: orig.height });
+                  }
+                } else {
+                  const quality = targetDpi >= 300 ? 0.76 : 0.86;
+                  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+                  if (blob) {
+                    const image = await pdfDoc.embedJpg(await (await changeDpi(blob, targetDpi)).arrayBuffer());
+                    const newPage = pdfDoc.addPage([orig.width, orig.height]);
+                    newPage.drawImage(image, { x: 0, y: 0, width: orig.width, height: orig.height });
+                  }
                 }
+                canvas.width = 0;
+                canvas.height = 0;
               }
               zip.file(`${file.name.replace(/\.pdf$/i, '')}_${targetDpi}dpi.pdf`, await pdfDoc.save());
             } else {
@@ -786,7 +878,12 @@ export default function App() {
             const key = Object.keys(zip.files)[0];
             downloadBlob(await zip.file(key)!.async('blob'), key);
           }
-          setStatus({ message: `✅ Cập nhật DPI ${targetDpi} thành công!`, type: 'success' });
+          setStatus({
+            message: currentPreserveOriginal
+              ? `✅ Cập nhật DPI ${targetDpi} thành công (giữ nguyên chất lượng gốc)!`
+              : `✅ Cập nhật DPI ${targetDpi} thành công!`,
+            type: 'success',
+          });
           break;
         }
 
@@ -1387,7 +1484,7 @@ export default function App() {
           <p className="text-lg text-slate-500 max-w-2xl mx-auto">
             Bộ công cụ thông minh cho văn phòng
           </p>
-          <p className="text-sm text-slate-400 mt-2 font-medium tracking-widest uppercase">V.2.0.5a • Bản cây nhà lá vườn</p>
+          <p className="text-sm text-slate-400 mt-2 font-medium tracking-widest uppercase">V.2.0.6 • Cập nhật 16/12/2026 • Bản cây nhà lá vườn</p>
         </motion.div>
       </header>
 
@@ -1522,8 +1619,72 @@ export default function App() {
               
               <div className="flex-1 min-h-0 overflow-y-auto py-3.5 pr-1 space-y-4 custom-scrollbar">
                 {(toolInput.type === 'settings' || ['IMG_TO_PDF', 'PDF_TO_IMG', 'COMPRESS_PDF', 'CONVERT_IMAGE', 'CHANGE_DPI'].includes(toolInput.action)) && (
-                   <div className="space-y-6 bg-slate-50 p-6 rounded-2xl border border-slate-100">
-                      {['IMG_TO_PDF', 'PDF_TO_IMG', 'COMPRESS_PDF', 'CONVERT_IMAGE'].includes(toolInput.action) && (
+                   <div className="space-y-5 bg-slate-50 p-5 sm:p-6 rounded-2xl border border-slate-100">
+                      {['IMG_TO_PDF', 'PDF_TO_IMG', 'CONVERT_IMAGE', 'CHANGE_DPI'].includes(toolInput.action) && (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={!!toolInput.preserveOriginal}
+                          onClick={() =>
+                            setToolInput({
+                              ...toolInput,
+                              preserveOriginal: !toolInput.preserveOriginal,
+                            })
+                          }
+                          className={`w-full flex items-start justify-between gap-3 p-3.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            toolInput.preserveOriginal
+                              ? 'bg-emerald-50 border-emerald-400 shadow-xs'
+                              : 'bg-white border-slate-200 hover:border-blue-300'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <div
+                              className={`w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 mt-0.5 ${
+                                toolInput.preserveOriginal
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              <ShieldCheck className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <div
+                                className={`text-xs font-bold ${
+                                  toolInput.preserveOriginal ? 'text-emerald-900' : 'text-slate-800'
+                                }`}
+                              >
+                                Giữ nguyên chất lượng gốc
+                              </div>
+                              <p
+                                className={`text-[11px] leading-snug mt-0.5 ${
+                                  toolInput.preserveOriginal ? 'text-emerald-700' : 'text-slate-500'
+                                }`}
+                              >
+                                {toolInput.action === 'IMG_TO_PDF'
+                                  ? 'Nhúng trực tiếp dữ liệu ảnh gốc (JPG/PNG) vào PDF, không nén lại và giữ nguyên pixel & DPI gốc.'
+                                  : toolInput.action === 'PDF_TO_IMG'
+                                    ? 'Xuất ảnh định dạng PNG không nén mất dữ liệu (lossless), giữ trọn độ sắc nét chữ và hình.'
+                                    : toolInput.action === 'CONVERT_IMAGE'
+                                      ? 'Giữ nguyên kích thước pixel, DPI gốc và chất lượng tối đa (PNG không nén mất dữ liệu).'
+                                      : 'Giữ nguyên điểm ảnh gốc cho hình ảnh và xuất không nén mất dữ liệu cho PDF.'}
+                              </p>
+                            </div>
+                          </div>
+                          <div
+                            className={`w-10 h-6 rounded-full p-0.5 transition-colors flex-shrink-0 mt-1 ${
+                              toolInput.preserveOriginal ? 'bg-emerald-600' : 'bg-slate-300'
+                            }`}
+                          >
+                            <div
+                              className={`w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                                toolInput.preserveOriginal ? 'translate-x-4' : 'translate-x-0'
+                              }`}
+                            />
+                          </div>
+                        </button>
+                      )}
+
+                      {['IMG_TO_PDF', 'PDF_TO_IMG', 'COMPRESS_PDF', 'CONVERT_IMAGE'].includes(toolInput.action) && !toolInput.preserveOriginal && (
                         <div className="space-y-3">
                           <label className="text-xs font-bold text-slate-500 uppercase tracking-wider flex justify-between">
                             Chất lượng nén: <span className="text-blue-600">{toolInput.quality}%</span>
@@ -1539,7 +1700,8 @@ export default function App() {
                         </div>
                       )}
 
-                      {['IMG_TO_PDF', 'PDF_TO_IMG', 'COMPRESS_PDF', 'CONVERT_IMAGE', 'CHANGE_DPI'].includes(toolInput.action) && (
+                      {['IMG_TO_PDF', 'PDF_TO_IMG', 'COMPRESS_PDF', 'CONVERT_IMAGE', 'CHANGE_DPI'].includes(toolInput.action) &&
+                        (!toolInput.preserveOriginal || toolInput.action === 'PDF_TO_IMG' || toolInput.action === 'CHANGE_DPI') && (
                         <div className="space-y-3">
                           <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">
                             Độ phân giải (DPI)
@@ -2039,7 +2201,8 @@ export default function App() {
                   </div>
                   <div className="bg-slate-50 p-4 rounded-xl text-left">
                     <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Phiên bản</div>
-                    <div className="text-slate-700 font-bold">V.2.0.5a - Bản cây nhà lá vườn</div>
+                    <div className="text-slate-700 font-bold">V.2.0.6 - Bản cây nhà lá vườn</div>
+                    <div className="text-xs text-slate-500 mt-1">Ngày phát hành: 16/12/2026</div>
                   </div>
                   <a 
                     href="https://fb.com/minhtri.pham.1997" 

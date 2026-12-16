@@ -17,7 +17,7 @@ async function sendFileToBackendConverter(file: File, onProgress?: (msg: string)
   const formData = new FormData();
   formData.append("file", file);
 
-  if (onProgress) onProgress("Đang tải tệp lên và tiến hành kết xuất PDF chính xác 100% (LibreOffice)...");
+  if (onProgress) onProgress("Đang tải tệp lên và chuyển đổi sang PDF...");
 
   const response = await fetch("/api/convert-doc", {
     method: "POST",
