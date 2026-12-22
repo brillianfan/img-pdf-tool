@@ -44,6 +44,7 @@ import { PdfSplitModal } from './components/PdfSplitModal';
 import { ImageRotateModal } from './components/ImageRotateModal';
 import { PdfOrganizeModal, OrganizePdfExecuteItem } from './components/PdfOrganizeModal';
 import { PdfUnlockModal, UnlockPdfExecuteItem } from './components/PdfUnlockModal';
+import { WordToPdfModal } from './components/WordToPdfModal';
 import {
   rotateImagePreserveOriginal,
   prepareOriginalImageForPdf,
@@ -413,6 +414,8 @@ export default function App() {
   const [organizePdfExtraFiles, setOrganizePdfExtraFiles] = useState<File[]>([]);
   const [showUnlockPdfModal, setShowUnlockPdfModal] = useState(false);
   const [unlockPdfModalFiles, setUnlockPdfModalFiles] = useState<File[]>([]);
+  const [showWordToPdfModal, setShowWordToPdfModal] = useState(false);
+  const [wordToPdfModalFiles, setWordToPdfModalFiles] = useState<File[]>([]);
 
   const formatBytes = (bytes: number): string => {
     if (bytes === 0) return '0 B';
@@ -1420,6 +1423,19 @@ export default function App() {
       setShowUnlockPdfModal(true);
       return;
     }
+    if (action === 'WORD_TO_PDF') {
+      const droppedWords = (Array.from(e.dataTransfer.files) as File[]).filter(f => {
+        const lower = f.name.toLowerCase();
+        return lower.endsWith('.docx') || lower.endsWith('.doc');
+      });
+      if (droppedWords.length === 0 && e.dataTransfer.files.length > 0) {
+        setStatus({ message: '❌ Vui lòng chỉ kéo thả tệp Word (.docx, .doc).', type: 'error' });
+        return;
+      }
+      setWordToPdfModalFiles(droppedWords);
+      setShowWordToPdfModal(true);
+      return;
+    }
     if (action === 'SPLIT_PDF') {
       const droppedPdfs = (Array.from(e.dataTransfer.files) as File[]).filter(f => f.name.toLowerCase().endsWith('.pdf'));
       if (droppedPdfs.length === 0 && e.dataTransfer.files.length > 0) {
@@ -1527,6 +1543,9 @@ export default function App() {
                 } else if (tool.id === 'UNLOCK_PDF') {
                   setUnlockPdfModalFiles([]);
                   setShowUnlockPdfModal(true);
+                } else if (tool.id === 'WORD_TO_PDF') {
+                  setWordToPdfModalFiles([]);
+                  setShowWordToPdfModal(true);
                 } else if (tool.id === 'ROTATE_IMAGE') {
                   setRotateImageModalFiles([]);
                   setShowRotateImageModal(true);
@@ -2286,6 +2305,19 @@ export default function App() {
               setUnlockPdfModalFiles([]);
             }}
             onExecuteUnlock={handleExecuteUnlockPdfs}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Interactive Word to PDF Modal (docx-preview Live Preview + html2pdf.js scale:2 A4) */}
+      <AnimatePresence>
+        {showWordToPdfModal && (
+          <WordToPdfModal
+            initialFiles={wordToPdfModalFiles}
+            onClose={() => {
+              setShowWordToPdfModal(false);
+              setWordToPdfModalFiles([]);
+            }}
           />
         )}
       </AnimatePresence>

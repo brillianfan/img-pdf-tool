@@ -4,282 +4,15 @@ import { createServer as createViteServer } from "vite";
 import path from "path";
 import cors from "cors";
 import multer from "multer";
-import WordExtractor from "word-extractor";
-import JSZip from "jszip";
-import { PDFDocument, StandardFonts, rgb, type PDFFont } from "pdf-lib";
-import fontkit from "@pdf-lib/fontkit";
 import dotenv from "dotenv";
 import { spawn } from "child_process";
 import fs from "fs/promises";
 import os from "os";
 import sharp from "sharp";
+import { findChromiumBinary, findSofficeBinary, renderHtmlToPdf } from "./server/htmlToPdf.ts";
+import { convertWordBufferToPdfFallback } from "./server/docxFallbackPdf.ts";
 
 dotenv.config();
-
-interface DocParagraph {
-  text: string;
-  bold?: boolean;
-  fontSize?: number;
-  align?: "left" | "center" | "right";
-  spaceBefore?: number;
-  spaceAfter?: number;
-}
-
-let cachedSofficePromise: Promise<string | null> | null = null;
-
-function findSofficeBinary(): Promise<string | null> {
-  if (!cachedSofficePromise) {
-    cachedSofficePromise = (async () => {
-      for (const bin of ["soffice", "libreoffice"]) {
-        const available = await new Promise<boolean>((resolve) => {
-          const proc = spawn(bin, ["--version"]);
-          proc.on("error", () => resolve(false));
-          proc.on("close", (code) => resolve(code === 0));
-        });
-        if (available) return bin;
-      }
-      return null;
-    })();
-  }
-  return cachedSofficePromise;
-}
-
-function decodeXmlEntities(text: string): string {
-  return text
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
-}
-
-function extractParagraphsFromDocxXml(xml: string): DocParagraph[] {
-  const paragraphs: DocParagraph[] = [];
-
-  const extractParaText = (pXml: string): string => {
-    const withBreaks = pXml
-      .replace(/<w:tab\b[^>]*\/>/g, "    ")
-      .replace(/<w:br\b[^>]*\/>/g, "\n");
-    const texts: string[] = [];
-    const tRegex = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g;
-    let m: RegExpExecArray | null;
-    while ((m = tRegex.exec(withBreaks)) !== null) {
-      texts.push(decodeXmlEntities(m[1]));
-    }
-    return texts.join("");
-  };
-
-  // Walk top-level body children (<w:p> and <w:tbl>) in document order
-  const bodyMatch = xml.match(/<w:body\b[^>]*>([\s\S]*?)<\/w:body>/);
-  const bodyXml = bodyMatch ? bodyMatch[1] : xml;
-
-  const blockRegex = /<w:tbl\b[^>]*>[\s\S]*?<\/w:tbl>|<w:p\b[^>]*>[\s\S]*?<\/w:p>/g;
-  let blockMatch: RegExpExecArray | null;
-  while ((blockMatch = blockRegex.exec(bodyXml)) !== null) {
-    const block = blockMatch[0];
-    if (block.startsWith("<w:tbl")) {
-      const rowRegex = /<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g;
-      let rowMatch: RegExpExecArray | null;
-      while ((rowMatch = rowRegex.exec(block)) !== null) {
-        const cells: string[] = [];
-        const cellRegex = /<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g;
-        let cellMatch: RegExpExecArray | null;
-        while ((cellMatch = cellRegex.exec(rowMatch[1])) !== null) {
-          const cellText = extractParaText(cellMatch[1]).replace(/\s+/g, " ").trim();
-          cells.push(cellText);
-        }
-        const rowLine = cells.filter(Boolean).join("  |  ");
-        if (rowLine) {
-          paragraphs.push({ text: rowLine, fontSize: 10.5, spaceAfter: 5 });
-        }
-      }
-      paragraphs.push({ text: "", spaceAfter: 4 });
-    } else {
-      const styleMatch = block.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/);
-      const styleVal = (styleMatch?.[1] || "").toLowerCase();
-      const alignMatch = block.match(/<w:jc\b[^>]*w:val="([^"]+)"/);
-      const rawAlign = alignMatch?.[1];
-      const align: "left" | "center" | "right" =
-        rawAlign === "center" ? "center" : rawAlign === "right" ? "right" : "left";
-
-      const isTitle = styleVal.includes("title");
-      const isH1 = styleVal === "heading1" || styleVal === "heading 1";
-      const isH2 = styleVal === "heading2" || styleVal === "heading 2";
-      const isH3 = styleVal.startsWith("heading");
-      const hasBoldRun = /<w:b(?:\s+w:val="(?:true|1)")?\s*\/>/.test(block);
-
-      const text = extractParaText(block);
-      const lines = text.split("\n");
-      for (const line of lines) {
-        paragraphs.push({
-          text: line,
-          bold: isTitle || isH1 || isH2 || isH3 || (hasBoldRun && line.trim().length > 0 && line.trim().length < 120),
-          fontSize: isTitle ? 18 : isH1 ? 15 : isH2 ? 13 : isH3 ? 12 : 11,
-          align,
-          spaceBefore: isTitle || isH1 ? 8 : isH2 || isH3 ? 6 : 0,
-          spaceAfter: isTitle || isH1 ? 8 : 6,
-        });
-      }
-    }
-  }
-
-  return paragraphs;
-}
-
-function sanitizeTextForFont(text: string, font: PDFFont): string {
-  const cleaned = text.replace(/[\r\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
-  let result = "";
-  for (const ch of cleaned) {
-    try {
-      font.encodeText(ch);
-      result += ch;
-    } catch {
-      result += " ";
-    }
-  }
-  return result;
-}
-
-function wrapLine(text: string, font: PDFFont, fontSize: number, maxWidth: number): string[] {
-  if (!text.trim()) return [""];
-  const words = text.split(/(\s+)/);
-  const lines: string[] = [];
-  let current = "";
-
-  for (const token of words) {
-    const candidate = current + token;
-    if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
-      current = candidate;
-    } else if (!current.trim()) {
-      // Single long word exceeds line width: break by character
-      let chunk = "";
-      for (const ch of token) {
-        if (font.widthOfTextAtSize(chunk + ch, fontSize) > maxWidth && chunk) {
-          lines.push(chunk);
-          chunk = ch;
-        } else {
-          chunk += ch;
-        }
-      }
-      current = chunk;
-    } else {
-      lines.push(current.trimEnd());
-      current = token.trimStart();
-    }
-  }
-  if (current) lines.push(current.trimEnd());
-  return lines;
-}
-
-async function convertWordBufferToPdfFallback(buffer: Buffer, filename: string): Promise<Buffer> {
-  let paragraphs: DocParagraph[] = [];
-  const lower = filename.toLowerCase();
-
-  if (lower.endsWith(".docx")) {
-    try {
-      const zip = await JSZip.loadAsync(buffer);
-      const docXmlFile = zip.file("word/document.xml");
-      if (docXmlFile) {
-        const xml = await docXmlFile.async("string");
-        paragraphs = extractParagraphsFromDocxXml(xml);
-      }
-    } catch (err) {
-      console.warn("[API convert-doc] DOCX XML parse fallback to WordExtractor:", err);
-    }
-  }
-
-  if (paragraphs.length === 0) {
-    const extractor = new WordExtractor();
-    const extracted = await extractor.extract(buffer);
-    const body = extracted.getBody() || "";
-    paragraphs = body.split(/\r?\n/).map((line) => ({
-      text: line,
-      fontSize: 11,
-      spaceAfter: 5,
-    }));
-  }
-
-  const pdfDoc = await PDFDocument.create();
-  pdfDoc.registerFontkit(fontkit);
-
-  let regularFont: PDFFont;
-  let boldFont: PDFFont;
-  try {
-    const [regBytes, boldBytes] = await Promise.all([
-      fs.readFile("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-      fs.readFile("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-    ]);
-    regularFont = await pdfDoc.embedFont(regBytes, { subset: true });
-    boldFont = await pdfDoc.embedFont(boldBytes, { subset: true });
-  } catch {
-    regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
-    boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  }
-
-  const pageWidth = 595.28; // A4 pt
-  const pageHeight = 841.89;
-  const marginX = 56;
-  const marginTop = 56;
-  const marginBottom = 56;
-  const maxWidth = pageWidth - marginX * 2;
-
-  let page = pdfDoc.addPage([pageWidth, pageHeight]);
-  let cursorY = pageHeight - marginTop;
-
-  const ensureSpace = (needed: number) => {
-    if (cursorY - needed < marginBottom) {
-      page = pdfDoc.addPage([pageWidth, pageHeight]);
-      cursorY = pageHeight - marginTop;
-    }
-  };
-
-  for (const para of paragraphs) {
-    const fontSize = para.fontSize ?? 11;
-    const lineHeight = fontSize * 1.45;
-    const font = para.bold ? boldFont : regularFont;
-    const safeText = sanitizeTextForFont(para.text, font);
-
-    if (para.spaceBefore) {
-      cursorY -= para.spaceBefore;
-    }
-
-    if (!safeText.trim()) {
-      cursorY -= lineHeight * 0.65;
-      if (cursorY < marginBottom) {
-        page = pdfDoc.addPage([pageWidth, pageHeight]);
-        cursorY = pageHeight - marginTop;
-      }
-      continue;
-    }
-
-    const wrapped = wrapLine(safeText, font, fontSize, maxWidth);
-    for (const line of wrapped) {
-      ensureSpace(lineHeight);
-      const lineWidth = font.widthOfTextAtSize(line, fontSize);
-      let x = marginX;
-      if (para.align === "center") {
-        x = Math.max(marginX, (pageWidth - lineWidth) / 2);
-      } else if (para.align === "right") {
-        x = Math.max(marginX, pageWidth - marginX - lineWidth);
-      }
-      page.drawText(line, {
-        x,
-        y: cursorY - fontSize,
-        size: fontSize,
-        font,
-        color: rgb(0.1, 0.12, 0.16),
-      });
-      cursorY -= lineHeight;
-    }
-
-    cursorY -= para.spaceAfter ?? 5;
-  }
-
-  const pdfBytes = await pdfDoc.save();
-  return Buffer.from(pdfBytes);
-}
 
 async function startServer() {
   const app = express();
@@ -298,11 +31,50 @@ async function startServer() {
 
   // Health check
   app.get("/api/health", async (req, res) => {
-    const soffice = await findSofficeBinary();
-    res.json({ status: "ok", libreoffice: Boolean(soffice), time: new Date().toISOString() });
+    const [soffice, chromium] = await Promise.all([findSofficeBinary(), findChromiumBinary()]);
+    res.json({
+      status: "ok",
+      libreoffice: Boolean(soffice),
+      chromium: Boolean(chromium),
+      time: new Date().toISOString(),
+    });
   });
 
   const upload = multer({ storage: multer.memoryStorage() });
+
+  // High-fidelity HTML (rendered from .docx via docx-preview) to vector PDF via headless Chromium
+  app.post(
+    "/api/render-html-pdf",
+    express.json({ limit: "50mb" }),
+    async (req, res) => {
+      try {
+        const html = typeof req.body?.html === "string" ? req.body.html : "";
+        const css = typeof req.body?.css === "string" ? req.body.css : "";
+        const title = typeof req.body?.title === "string" ? req.body.title : "document";
+
+        if (!html.trim()) {
+          return res.status(400).json({ error: "Không có nội dung HTML để kết xuất PDF." });
+        }
+
+        const pdfBuffer = await renderHtmlToPdf({ html, css, title });
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="${encodeURIComponent(title.replace(/\.docx?$/i, ""))}.pdf"`
+        );
+        res.send(pdfBuffer);
+      } catch (error: any) {
+        if (error?.code === "CHROMIUM_UNAVAILABLE") {
+          return res.status(503).json({
+            error: "Chromium không khả dụng trên máy chủ.",
+            code: "CHROMIUM_UNAVAILABLE",
+          });
+        }
+        console.error("[API render-html-pdf] Error rendering PDF:", error);
+        res.status(500).json({ error: `Lỗi kết xuất PDF: ${error.message || error}` });
+      }
+    }
+  );
 
   // Unified Word (.doc and .docx) to PDF conversion endpoint
   app.post("/api/convert-doc", upload.single("file"), async (req, res) => {
