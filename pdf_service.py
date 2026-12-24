@@ -1,23 +1,33 @@
 import os
+import shutil
 import subprocess
 import tempfile
-import shutil
 import logging
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
+from typing import Optional
+from urllib.parse import quote
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
+
+try:
+    from docx2pdf import convert as docx2pdf_convert  # type: ignore
+except ImportError:
+    docx2pdf_convert = None
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
 logger = logging.getLogger("pdf_service")
 
 app = FastAPI(
     title="High-Fidelity Word-to-PDF Conversion Service",
-    description="FastAPI service utilizing LibreOffice for 100% accurate Word-to-PDF rendering.",
-    version="1.0.0"
+    description="FastAPI service using LibreOffice Headless (or docx2pdf fallback) to convert .docx/.doc to pure vector PDF.",
+    version="2.0.0",
 )
 
-# Enable CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -26,76 +36,123 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+def find_soffice_binary() -> Optional[str]:
+    return shutil.which("soffice") or shutil.which("libreoffice")
+
+
+def cleanup_temp_dir(path: str) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def convert_with_libreoffice(soffice_bin: str, input_path: str, out_dir: str) -> str:
+    cmd = [
+        soffice_bin,
+        "--headless",
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        out_dir,
+        input_path,
+    ]
+    result = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"LibreOffice lỗi: {(result.stderr or result.stdout).strip()[:300]}")
+
+    pdf_path = os.path.join(out_dir, "document.pdf")
+    if os.path.exists(pdf_path):
+        return pdf_path
+
+    candidates = [f for f in os.listdir(out_dir) if f.lower().endswith(".pdf")]
+    if candidates:
+        return os.path.join(out_dir, candidates[0])
+
+    raise RuntimeError("Không tìm thấy tệp PDF đầu ra sau khi chạy LibreOffice.")
+
+
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "libreoffice": shutil.which("soffice") is not None}
+    return {
+        "status": "ok",
+        "libreoffice": find_soffice_binary() is not None,
+        "docx2pdf": docx2pdf_convert is not None,
+    }
+
 
 @app.post("/convert")
 async def convert_word_to_pdf(file: UploadFile = File(...)):
-    filename = file.filename.lower()
-    if not (filename.endswith(".docx") or filename.endswith(".doc")):
-        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ tệp tin định dạng .doc hoặc .docx")
-
-    # Create temporary directory for isolated execution
-    temp_dir = tempfile.mkdtemp()
-    input_ext = ".docx" if filename.endswith(".docx") else ".doc"
-    input_path = os.path.join(temp_dir, f"document{input_ext}")
-    
-    try:
-        # Save uploaded file
-        logger.info(f"Received file: {file.filename}, saving to temporary path: {input_path}")
-        with open(input_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-
-        # Execute LibreOffice in headless mode
-        # soffice --headless --convert-to pdf --outdir <temp_dir> <input_path>
-        logger.info("Executing LibreOffice headless conversion...")
-        cmd = [
-            "soffice",
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            temp_dir,
-            input_path
-        ]
-        
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-        
-        if result.returncode != 0:
-            logger.error(f"LibreOffice conversion failed: {result.stderr}")
-            raise HTTPException(status_code=500, detail=f"Lỗi chuyển đổi LibreOffice: {result.stderr}")
-
-        # Locate the output PDF file
-        pdf_path = os.path.join(temp_dir, "document.pdf")
-        if not os.path.exists(pdf_path):
-            # Check for alternative naming (sometimes matches original filename)
-            files = [f for f in os.listdir(temp_dir) if f.endswith(".pdf")]
-            if files:
-                pdf_path = os.path.join(temp_dir, files[0])
-            else:
-                raise HTTPException(status_code=500, detail="Không tìm thấy tệp PDF được tạo ra.")
-
-        # Prepare path to return after closing request
-        # To avoid deleting before sending, we'll return FileResponse and clean up after,
-        # but since FileResponse keeps the file open during response, we can use a custom
-        # background task or load into memory. To be absolutely safe, we read into memory
-        # or use FileResponse with a background cleanup task.
-        # Let's use custom BackgroundTask for safe deletion.
-        
-        logger.info(f"Conversion successful, returning PDF file: {pdf_path}")
-        return FileResponse(
-            pdf_path, 
-            media_type="application/pdf", 
-            filename=file.filename.rsplit(".", 1)[0] + ".pdf"
+    original_name = os.path.basename(file.filename or "document.docx")
+    lower_name = original_name.lower()
+    if not (lower_name.endswith(".docx") or lower_name.endswith(".doc")):
+        raise HTTPException(
+            status_code=400,
+            detail="Chỉ hỗ trợ tệp tin định dạng .docx hoặc .doc.",
         )
 
-    except subprocess.TimeoutExpired:
-        logger.error("LibreOffice conversion timed out (60s)")
-        raise HTTPException(status_code=504, detail="Quá thời gian chuyển đổi tài liệu (60 giây)")
-    except Exception as e:
-        logger.error(f"Error during conversion: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Lỗi chuyển đổi: {str(e)}")
+    temp_dir = tempfile.mkdtemp(prefix="docx2pdf_")
+    ext = ".docx" if lower_name.endswith(".docx") else ".doc"
+    input_path = os.path.join(temp_dir, f"document{ext}")
 
-# Note: We will handle directory cleanup of temp_dir periodically or let the OS handle it, 
-# or clean it up when the server restarts or via background worker.
+    try:
+        with open(input_path, "wb") as out_f:
+            shutil.copyfileobj(file.file, out_f)
+
+        soffice_bin = find_soffice_binary()
+        engine = ""
+
+        if soffice_bin:
+            logger.info("Converting %s using LibreOffice (%s)...", original_name, soffice_bin)
+            pdf_path = convert_with_libreoffice(soffice_bin, input_path, temp_dir)
+            engine = "libreoffice"
+        elif docx2pdf_convert is not None and ext == ".docx":
+            logger.info("Converting %s using docx2pdf...", original_name)
+            pdf_path = os.path.join(temp_dir, "document.pdf")
+            docx2pdf_convert(input_path, pdf_path)
+            if not os.path.exists(pdf_path):
+                raise RuntimeError("docx2pdf không tạo được tệp PDF đầu ra.")
+            engine = "docx2pdf"
+        else:
+            raise HTTPException(
+                status_code=503,
+                detail="Máy chủ Python chưa cài LibreOffice (soffice) hoặc docx2pdf.",
+            )
+
+        base_name = os.path.splitext(original_name)[0] or "document"
+        download_name = f"{base_name}.pdf"
+        encoded_name = quote(download_name)
+
+        return FileResponse(
+            path=pdf_path,
+            media_type="application/pdf",
+            filename=download_name,
+            headers={
+                "Content-Disposition": f"attachment; filename=\"document.pdf\"; filename*=UTF-8''{encoded_name}",
+                "X-PDF-Engine": engine,
+            },
+            # Always delete the temp directory right after streaming finishes
+            background=BackgroundTask(cleanup_temp_dir, temp_dir),
+        )
+    except HTTPException:
+        cleanup_temp_dir(temp_dir)
+        raise
+    except subprocess.TimeoutExpired:
+        cleanup_temp_dir(temp_dir)
+        raise HTTPException(status_code=504, detail="Quá thời gian chuyển đổi tài liệu (90 giây).")
+    except Exception as exc:
+        cleanup_temp_dir(temp_dir)
+        logger.exception("Conversion failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Lỗi chuyển đổi Word sang PDF: {exc}")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run("pdf_service:app", host="0.0.0.0", port=port, reload=False)

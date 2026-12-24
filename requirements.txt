@@ -1,0 +1,10 @@
+# Python FastAPI Word-to-PDF Vector Conversion Service
+# Install: pip install -r requirements.txt
+# System requirement (Linux/Docker): apt-get install -y libreoffice fonts-noto-core fonts-liberation
+# Run: uvicorn pdf_service:app --host 0.0.0.0 --port 8000
+
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+python-multipart>=0.0.9
+# Optional fallback on Windows/macOS with Microsoft Word installed:
+docx2pdf>=0.1.8

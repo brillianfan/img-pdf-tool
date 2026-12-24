@@ -2309,7 +2309,7 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Interactive Word to PDF Modal (docx-preview Live Preview + html2pdf.js scale:2 A4) */}
+      {/* Interactive Word to PDF Modal (docx-preview + Native Print Vector PDF) */}
       <AnimatePresence>
         {showWordToPdfModal && (
           <WordToPdfModal

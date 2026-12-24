@@ -21,3 +21,112 @@ body {
 input[type="range"]::-webkit-slider-thumb {
   @apply w-5 h-5 bg-blue-600 rounded-full border-2 border-white shadow-md cursor-pointer appearance-none;
 }
+
+/* Native browser vector print container (#print-area) rendered via docx-preview */
+#print-area {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 0;
+  }
+
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    width: auto !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  body > *:not(#print-area) {
+    display: none !important;
+  }
+
+  #print-area {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    overflow: visible !important;
+  }
+
+  #print-area,
+  #print-area *,
+  #print-area *::before,
+  #print-area *::after {
+    box-sizing: border-box !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  #print-area section.docx {
+    box-shadow: none !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    display: flex !important;
+    flex-flow: column nowrap !important;
+    position: relative !important;
+    break-after: page;
+    page-break-after: always;
+  }
+
+  #print-area section.docx:last-of-type {
+    break-after: auto;
+    page-break-after: auto;
+  }
+
+  #print-area section.docx.print-single-page {
+    overflow: hidden !important;
+  }
+
+  #print-area section.docx.print-flow-page {
+    overflow: visible !important;
+    height: auto !important;
+    min-height: 0 !important;
+    width: 100% !important;
+    padding: 0 !important;
+  }
+
+  #print-area .docx table {
+    border-collapse: collapse;
+    max-width: 100%;
+  }
+
+  #print-area .docx thead {
+    display: table-header-group;
+  }
+
+  #print-area .docx tr,
+  #print-area .docx img,
+  #print-area .docx figure {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  #print-area .docx.print-avoid-breaks table.docx-short-table {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  #print-area .docx h1,
+  #print-area .docx h2,
+  #print-area .docx h3,
+  #print-area .docx h4,
+  #print-area .docx h5,
+  #print-area .docx h6 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  #print-area .docx img {
+    max-width: 100%;
+  }
+}
+

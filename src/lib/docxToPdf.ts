@@ -1,11 +1,9 @@
 import { renderAsync } from "docx-preview";
-import html2pdf from "html2pdf.js";
-
-export type WordExportMode = "html2pdf" | "vector";
 
 export interface RenderedDocxPayload {
   html: string;
   css: string;
+  fallbackFontCss: string;
   srcDoc: string;
   sectionCount: number;
   orientation: "portrait" | "landscape";
@@ -15,6 +13,7 @@ export interface RenderedDocxPayload {
 interface BackendCapabilities {
   libreoffice: boolean;
   chromium: boolean;
+  pythonService: boolean;
   checkedAt: number;
 }
 
@@ -35,6 +34,7 @@ async function getBackendCapabilities(): Promise<BackendCapabilities> {
       cachedCaps = {
         libreoffice: Boolean(data?.libreoffice),
         chromium: Boolean(data?.chromium),
+        pythonService: Boolean(data?.pythonService),
         checkedAt: Date.now(),
       };
       return cachedCaps;
@@ -42,7 +42,7 @@ async function getBackendCapabilities(): Promise<BackendCapabilities> {
   } catch {
     // Ignore health probe failures and fall back gracefully
   }
-  return { libreoffice: false, chromium: false, checkedAt: Date.now() };
+  return { libreoffice: false, chromium: false, pythonService: false, checkedAt: Date.now() };
 }
 
 function detectFontFormatFromBase64(b64: string): { mime: string; format: string } {
@@ -136,18 +136,17 @@ function buildPreviewSrcDoc(
       .docx th,
       .docx img,
       .docx figure,
-      .docx svg,
-      .docx-avoid-break {
-        page-break-inside: avoid !important;
-        break-inside: avoid !important;
+      .docx svg {
+        page-break-inside: avoid;
+        break-inside: avoid;
       }
     `
     : `
       .docx tr,
       .docx img,
       .docx figure {
-        page-break-inside: avoid !important;
-        break-inside: avoid !important;
+        page-break-inside: avoid;
+        break-inside: avoid;
       }
     `;
 
@@ -178,14 +177,14 @@ ${normalizedCss}
     color: #000000;
     font-family: "Times New Roman", "Tinos", "Noto Serif", "Arial", "Arimo", "Roboto", serif;
   }
-  #docx-export-root {
+  .docx-preview-root {
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 24px;
     padding: 24px 16px;
   }
-  #docx-export-root > section.docx {
+  .docx-preview-root > section.docx {
     background: #ffffff;
     box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16), 0 1px 3px rgba(15, 23, 42, 0.08);
     position: relative;
@@ -210,38 +209,17 @@ ${normalizedCss}
     break-after: avoid;
   }
   ${avoidBreakCss}
-
-  /* Clean flat layout toggled automatically when exporting via html2pdf.js */
-  body.pdf-exporting {
-    background: #ffffff !important;
-  }
-  body.pdf-exporting #docx-export-root {
-    display: block !important;
-    padding: 0 !important;
-    gap: 0 !important;
-    background: #ffffff !important;
-  }
-  body.pdf-exporting #docx-export-root > section.docx {
-    box-shadow: none !important;
-    margin: 0 !important;
-    background: #ffffff !important;
-    overflow: visible !important;
-  }
-  body.pdf-exporting #docx-export-root > section.docx:not(:last-child) {
-    page-break-after: always !important;
-    break-after: page !important;
-  }
 </style>
 </head>
 <body>
-  <div id="docx-export-root">${html}</div>
+  <div class="docx-preview-root">${html}</div>
 </body>
 </html>`;
 }
 
 /**
- * Parses a .docx File using docx-preview and returns an isolated HTML srcDoc
- * suitable for both Live Preview (inside an iframe) and clean html2pdf.js capture.
+ * Parses a .docx File using docx-preview and returns the rendered HTML, CSS,
+ * Vietnamese font fallbacks, and an isolated srcDoc for Live Preview.
  */
 export async function renderDocxToPreviewPayload(
   file: File,
@@ -288,7 +266,7 @@ export async function renderDocxToPreviewPayload(
       trimXmlDeclaration: true,
     });
 
-    // Wait for base64 images inside the offscreen render to finish decoding
+    // Wait for embedded base64 images to finish decoding
     const imgs = Array.from(bodyContainer.querySelectorAll("img"));
     await Promise.all(
       imgs.map((img) => {
@@ -325,6 +303,7 @@ export async function renderDocxToPreviewPayload(
     return {
       html,
       css: normalizedCss,
+      fallbackFontCss,
       srcDoc,
       sectionCount: Math.max(1, sections.length),
       orientation,
@@ -336,37 +315,26 @@ export async function renderDocxToPreviewPayload(
 }
 
 /**
- * Captures the rendered docx-preview DOM inside an isolated iframe using
- * html2pdf.js (html2canvas scale: 2 + jsPDF A4) and returns the PDF Blob.
+ * Triggers native browser printing (window.print()) strictly on #print-area
+ * with @media print and @page { size: A4; margin: 0; } to generate a 100% pure
+ * vector PDF with razor-sharp selectable text and tables.
  */
-export async function exportIframeWithHtml2Pdf(params: {
-  iframeDoc: Document;
+export async function printDocxAreaNative(params: {
   filename: string;
-  orientation?: "portrait" | "landscape";
-  scale?: number;
   avoidBreaks?: boolean;
-  onProgress?: (percent: number, message: string) => void;
-}): Promise<Blob> {
-  const {
-    iframeDoc,
-    filename,
-    orientation = "portrait",
-    scale = 2,
-    avoidBreaks = true,
-    onProgress,
-  } = params;
-
-  const exportRoot = iframeDoc.getElementById("docx-export-root");
-  if (!exportRoot) {
-    throw new Error("Không tìm thấy vùng xem trước nội dung Word để xuất PDF.");
+  orientation?: "portrait" | "landscape";
+}): Promise<void> {
+  const { filename, avoidBreaks = true, orientation = "portrait" } = params;
+  const printArea = document.getElementById("print-area");
+  if (!printArea) {
+    throw new Error("Không tìm thấy vùng in (#print-area).");
   }
 
-  onProgress?.(20, "Đang nạp font chữ tiếng Việt & hình ảnh độ phân giải cao...");
-  if (iframeDoc.fonts?.ready) {
-    await iframeDoc.fonts.ready;
+  if (document.fonts?.ready) {
+    await document.fonts.ready;
   }
 
-  const imgs = Array.from(exportRoot.querySelectorAll("img"));
+  const imgs = Array.from(printArea.querySelectorAll("img"));
   await Promise.all(
     imgs.map((img) => {
       if (img.complete) return Promise.resolve();
@@ -378,101 +346,149 @@ export async function exportIframeWithHtml2Pdf(params: {
     })
   );
 
-  // Mark only tables that fit comfortably on one A4 page to avoid splitting mid-table
-  // while letting giant multi-page tables break cleanly between rows.
-  const pageHeightPx = orientation === "landscape" ? 794 : 1122;
-  const markedTables: HTMLElement[] = [];
-  if (avoidBreaks) {
-    exportRoot.querySelectorAll("table").forEach((tbl) => {
-      const h = (tbl as HTMLElement).getBoundingClientRect().height;
-      if (h > 0 && h < pageHeightPx * 0.88) {
-        tbl.classList.add("docx-avoid-break");
-        markedTables.push(tbl as HTMLElement);
-      }
-    });
-  }
+  // Measure each section momentarily so single-page sections avoid extra blank pages
+  // and overflowing sections preserve Word margins on every continuation page.
+  const prevDisplay = printArea.style.display;
+  const prevPos = printArea.style.position;
+  const prevLeft = printArea.style.left;
+  const prevTop = printArea.style.top;
+  const prevVisibility = printArea.style.visibility;
 
-  const body = iframeDoc.body;
-  const prevClassName = body.className;
-  const sections = Array.from(exportRoot.querySelectorAll("section.docx")) as HTMLElement[];
-  const savedSectionStyles = sections.map((sec) => ({
+  printArea.style.display = "block";
+  printArea.style.position = "fixed";
+  printArea.style.left = "-100000px";
+  printArea.style.top = "0";
+  printArea.style.visibility = "hidden";
+
+  const sections = Array.from(printArea.querySelectorAll("section.docx")) as HTMLElement[];
+  const savedSectionDims = sections.map((sec) => ({
     el: sec,
-    minHeight: sec.style.minHeight,
     height: sec.style.height,
+    minHeight: sec.style.minHeight,
   }));
+  const pageRules: string[] = [];
+  const markedTables: HTMLElement[] = [];
 
-  try {
-    body.classList.add("pdf-exporting");
-    // Slightly reduce exact page min-height by 2px so sub-pixel rounding never creates blank pages
-    for (const sec of sections) {
-      const rawH = sec.style.minHeight;
-      if (rawH && !rawH.includes("calc")) {
-        sec.style.minHeight = `calc(${rawH} - 2px)`;
-      }
+  sections.forEach((sec, idx) => {
+    sec.classList.remove("print-single-page", "print-flow-page");
+    sec.classList.toggle("print-avoid-breaks", avoidBreaks);
+
+    const comp = window.getComputedStyle(sec);
+    const widthVal = sec.style.width || comp.width || (orientation === "landscape" ? "297mm" : "210mm");
+    const heightVal = sec.style.minHeight || comp.minHeight || (orientation === "landscape" ? "210mm" : "297mm");
+    const pTop = sec.style.paddingTop || comp.paddingTop || "0pt";
+    const pRight = sec.style.paddingRight || comp.paddingRight || "0pt";
+    const pBottom = sec.style.paddingBottom || comp.paddingBottom || "0pt";
+    const pLeft = sec.style.paddingLeft || comp.paddingLeft || "0pt";
+
+    const probe = document.createElement("div");
+    probe.style.position = "absolute";
+    probe.style.visibility = "hidden";
+    probe.style.width = widthVal;
+    probe.style.height = heightVal;
+    document.body.appendChild(probe);
+    const targetH = probe.getBoundingClientRect().height || (orientation === "landscape" ? 794 : 1122.5);
+    const targetW = probe.getBoundingClientRect().width || (orientation === "landscape" ? 1122.5 : 794);
+    document.body.removeChild(probe);
+
+    const prevOverflow = sec.style.overflow;
+    const prevHeight = sec.style.height;
+    sec.style.overflow = "visible";
+    sec.style.height = "auto";
+    const actualH = sec.scrollHeight;
+    sec.style.overflow = prevOverflow;
+    sec.style.height = prevHeight;
+
+    // Mark tables shorter than a single page so they never split mid-table when printing
+    if (avoidBreaks) {
+      sec.querySelectorAll("table").forEach((tbl) => {
+        const th = (tbl as HTMLElement).getBoundingClientRect().height;
+        if (th > 0 && th < targetH * 0.88) {
+          tbl.classList.add("docx-short-table");
+          markedTables.push(tbl as HTMLElement);
+        }
+      });
     }
 
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    onProgress?.(45, `Đang chụp bố cục độ phân giải cao (scale: ${scale})...`);
+    const secOrientation = targetW > targetH ? "landscape" : "portrait";
+    const pageName = `docx_native_p_${idx}`;
+    sec.style.page = pageName;
 
-    const pdfName = filename.replace(/\.docx?$/i, "") + ".pdf";
-    const avoidSelectors = avoidBreaks
-      ? ["tr", "img", "figure", "svg", ".docx-avoid-break"]
-      : ["tr", "img", "figure"];
-
-    const pdfOptions = {
-      filename: pdfName,
-      margin: 0,
-      image: { type: "jpeg" as const, quality: 0.96 },
-      enableLinks: true,
-      html2canvas: {
-        scale,
-        useCORS: true,
-        allowTaint: false,
-        backgroundColor: "#ffffff",
-        logging: false,
-        letterRendering: true,
-        scrollX: 0,
-        scrollY: 0,
-      },
-      jsPDF: {
-        unit: "mm",
-        format: "a4",
-        orientation,
-        compress: true,
-      },
-      pagebreak: {
-        mode: ["css", "legacy"],
-        avoid: avoidSelectors,
-      },
-    };
-
-    const worker = html2pdf()
-      .set(pdfOptions as unknown as Record<string, never>)
-      .from(exportRoot);
-
-    onProgress?.(75, "Đang đóng gói các trang PDF khổ A4...");
-    const pdfBlob: Blob = await worker.outputPdf("blob");
-    onProgress?.(100, "Hoàn tất! Tệp PDF đã sẵn sàng tải về.");
-    return pdfBlob;
-  } finally {
-    body.className = prevClassName;
-    for (const saved of savedSectionStyles) {
-      saved.el.style.minHeight = saved.minHeight;
-      saved.el.style.height = saved.height;
+    if (actualH <= targetH + 8) {
+      pageRules.push(`@page ${pageName} { size: A4 ${secOrientation}; margin: 0; }`);
+      sec.classList.add("print-single-page");
+      sec.style.height = `calc(${heightVal} - 0.5px)`;
+      sec.style.minHeight = "0";
+    } else {
+      pageRules.push(
+        `@page ${pageName} { size: A4 ${secOrientation}; margin: ${pTop} ${pRight} ${pBottom} ${pLeft}; }`
+      );
+      sec.classList.add("print-flow-page");
     }
-    markedTables.forEach((tbl) => tbl.classList.remove("docx-avoid-break"));
-  }
+  });
+
+  // Restore #print-area inline styles back to CSS control (hidden on screen, block in @media print)
+  printArea.style.display = prevDisplay;
+  printArea.style.position = prevPos;
+  printArea.style.left = prevLeft;
+  printArea.style.top = prevTop;
+  printArea.style.visibility = prevVisibility;
+
+  const dynamicStyle = document.createElement("style");
+  dynamicStyle.setAttribute("data-docx-print-pages", "true");
+  dynamicStyle.textContent = [
+    `@media print {`,
+    `  @page { size: A4 ${orientation}; margin: 0; }`,
+    ...pageRules,
+    `}`,
+  ].join("\n");
+  document.head.appendChild(dynamicStyle);
+
+  const originalTitle = document.title;
+  document.title = filename.replace(/\.docx?$/i, "") || originalTitle;
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    document.title = originalTitle;
+    if (dynamicStyle.parentNode) {
+      dynamicStyle.parentNode.removeChild(dynamicStyle);
+    }
+    savedSectionDims.forEach(({ el, height, minHeight }) => {
+      el.style.page = "";
+      el.style.height = height;
+      el.style.minHeight = minHeight;
+      el.classList.remove("print-single-page", "print-flow-page");
+    });
+    markedTables.forEach((tbl) => tbl.classList.remove("docx-short-table"));
+    window.removeEventListener("afterprint", cleanup);
+  };
+
+  window.addEventListener("afterprint", cleanup);
+
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  window.print();
 }
 
 /**
- * Exports a rendered docx payload as a crisp selectable-text vector PDF via the
- * server's headless Chromium endpoint (falling back to /api/convert-doc).
+ * Exports a .docx file to a crisp selectable-text vector PDF.
+ * Prefers POST /convert (Python FastAPI + LibreOffice Headless / local soffice)
+ * when available, otherwise uses the headless Chromium vector renderer.
  */
 export async function exportPayloadAsVectorPdf(
   file: File,
   payload: RenderedDocxPayload,
   onProgress?: (percent: number, message: string) => void
 ): Promise<Blob> {
+  const caps = await getBackendCapabilities();
+  if (caps.pythonService || caps.libreoffice) {
+    onProgress?.(40, "Đang gửi tệp Word tới API /convert (LibreOffice Headless)...");
+    const blob = await sendFileToBackendConverter(file, (msg) => onProgress?.(75, msg));
+    onProgress?.(100, "Hoàn tất xuất PDF vector qua LibreOffice!");
+    return blob;
+  }
+
   onProgress?.(35, "Đang gửi bố cục Word sang trình kết xuất PDF vector...");
   const response = await fetch("/api/render-html-pdf", {
     method: "POST",
@@ -486,7 +502,7 @@ export async function exportPayloadAsVectorPdf(
 
   if (!response.ok) {
     if (response.status === 503) {
-      onProgress?.(60, "Đang chuyển sang bộ xuất PDF dự phòng trên máy chủ...");
+      onProgress?.(60, "Đang chuyển sang bộ xuất PDF dự phòng trên máy chủ (/convert)...");
       return sendFileToBackendConverter(file, (msg) => onProgress?.(75, msg));
     }
     const errData = await response.json().catch(() => ({}));
@@ -506,7 +522,7 @@ export async function convertDocxToPdf(
   if (onProgress) onProgress("Đang kiểm tra trình chuyển đổi chất lượng cao...");
   const caps = await getBackendCapabilities();
 
-  if (caps.libreoffice) {
+  if (caps.pythonService || caps.libreoffice) {
     return sendFileToBackendConverter(file, onProgress);
   }
 
@@ -515,7 +531,7 @@ export async function convertDocxToPdf(
       const payload = await renderDocxToPreviewPayload(file, { avoidBreaks: true });
       return await exportPayloadAsVectorPdf(file, payload, (_pct, msg) => onProgress?.(msg));
     } catch (err) {
-      console.warn("[docxToPdf] Vector PDF render failed, falling back to /api/convert-doc:", err);
+      console.warn("[docxToPdf] Vector PDF render failed, falling back to /convert:", err);
       if (onProgress) onProgress("Đang chuyển sang bộ xuất PDF dự phòng...");
     }
   }
@@ -527,7 +543,7 @@ export async function convertDocToPdf(
   file: File,
   onProgress?: (msg: string) => void
 ): Promise<Blob> {
-  if (onProgress) onProgress("Đang kết nối với máy chủ chuyển đổi...");
+  if (onProgress) onProgress("Đang kết nối với API /convert...");
   return sendFileToBackendConverter(file, onProgress);
 }
 
@@ -538,9 +554,9 @@ async function sendFileToBackendConverter(
   const formData = new FormData();
   formData.append("file", file);
 
-  if (onProgress) onProgress("Đang tải tệp lên và chuyển đổi sang PDF...");
+  if (onProgress) onProgress("Đang tải tệp lên API /convert và chuyển đổi sang PDF vector...");
 
-  const response = await fetch("/api/convert-doc", {
+  const response = await fetch("/convert", {
     method: "POST",
     body: formData,
   });

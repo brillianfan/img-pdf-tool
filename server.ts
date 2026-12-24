@@ -19,6 +19,15 @@ async function startServer() {
   const httpServer = http.createServer(app);
   const PORT = 3000;
 
+  // Enable cross-origin isolation (SharedArrayBuffer) for LibreOffice WebAssembly
+  // Using 'credentialless' preserves compatibility with Google Fonts and CDN assets.
+  app.use((req, res, next) => {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Embedder-Policy", "credentialless");
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    next();
+  });
+
   app.use(cors());
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
@@ -29,13 +38,34 @@ async function startServer() {
     next();
   });
 
+  // Optional external/local Python FastAPI service URL (e.g. http://127.0.0.1:8000)
+  const PYTHON_PDF_SERVICE_URL = (process.env.PYTHON_PDF_SERVICE_URL || "").replace(/\/+$/, "");
+
+  async function probePythonPdfService(): Promise<boolean> {
+    if (!PYTHON_PDF_SERVICE_URL) return false;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      const resp = await fetch(`${PYTHON_PDF_SERVICE_URL}/health`, { signal: controller.signal });
+      clearTimeout(timer);
+      return resp.ok;
+    } catch {
+      return false;
+    }
+  }
+
   // Health check
   app.get("/api/health", async (req, res) => {
-    const [soffice, chromium] = await Promise.all([findSofficeBinary(), findChromiumBinary()]);
+    const [soffice, chromium, pythonService] = await Promise.all([
+      findSofficeBinary(),
+      findChromiumBinary(),
+      probePythonPdfService(),
+    ]);
     res.json({
       status: "ok",
       libreoffice: Boolean(soffice),
       chromium: Boolean(chromium),
+      pythonService,
       time: new Date().toISOString(),
     });
   });
@@ -57,10 +87,12 @@ async function startServer() {
         }
 
         const pdfBuffer = await renderHtmlToPdf({ html, css, title });
+        const encoded = encodeURIComponent(title.replace(/\.docx?$/i, "") + ".pdf");
         res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("X-PDF-Engine", "chromium-vector");
         res.setHeader(
           "Content-Disposition",
-          `attachment; filename="${encodeURIComponent(title.replace(/\.docx?$/i, ""))}.pdf"`
+          `attachment; filename="document.pdf"; filename*=UTF-8''${encoded}`
         );
         res.send(pdfBuffer);
       } catch (error: any) {
@@ -76,8 +108,8 @@ async function startServer() {
     }
   );
 
-  // Unified Word (.doc and .docx) to PDF conversion endpoint
-  app.post("/api/convert-doc", upload.single("file"), async (req, res) => {
+  // Shared handler for POST /convert and POST /api/convert-doc
+  const handleConvertWordToPdf = async (req: express.Request, res: express.Response) => {
     if (!req.file) {
       return res.status(400).json({ error: "Vui lòng chọn tệp tin để chuyển đổi." });
     }
@@ -89,75 +121,103 @@ async function startServer() {
 
     let tempDir: string | null = null;
     try {
-      const sofficeBin = await findSofficeBinary();
       let pdfBuffer: Buffer;
+      let engine = "node-fallback";
 
-      if (sofficeBin) {
-        console.log(`[API convert-doc] Converting ${filename} (${req.file.size} bytes) using ${sofficeBin}...`);
-        tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "word-to-pdf-"));
-        const ext = filename.endsWith(".docx") ? ".docx" : ".doc";
-        const inputPath = path.join(tempDir, `document${ext}`);
-        await fs.writeFile(inputPath, req.file.buffer);
+      // 1. Proxy to Python FastAPI (/convert) if configured and healthy
+      if (PYTHON_PDF_SERVICE_URL && (await probePythonPdfService())) {
+        console.log(`[API /convert] Forwarding ${filename} (${req.file.size} bytes) to Python FastAPI...`);
+        const formData = new FormData();
+        const fileBlob = new Blob([req.file.buffer], { type: req.file.mimetype });
+        formData.append("file", fileBlob, req.file.originalname);
 
-        const convertResult = await new Promise<{ code: number; stderr: string }>((resolve, reject) => {
-          const proc = spawn(sofficeBin, [
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            tempDir!,
-            inputPath,
-          ]);
-          let stderr = "";
-          const timer = setTimeout(() => {
-            proc.kill("SIGKILL");
-            reject(new Error("Quá thời gian chuyển đổi tài liệu (60 giây)."));
-          }, 60000);
-
-          proc.stderr.on("data", (chunk) => {
-            stderr += chunk.toString();
-          });
-          proc.on("error", (err) => {
-            clearTimeout(timer);
-            reject(err);
-          });
-          proc.on("close", (code) => {
-            clearTimeout(timer);
-            resolve({ code: code ?? 1, stderr });
-          });
+        const pyResp = await fetch(`${PYTHON_PDF_SERVICE_URL}/convert`, {
+          method: "POST",
+          body: formData,
         });
-
-        if (convertResult.code !== 0) {
-          throw new Error(`LibreOffice báo lỗi: ${convertResult.stderr.slice(0, 200)}`);
+        if (!pyResp.ok) {
+          const errText = await pyResp.text();
+          throw new Error(`Dịch vụ Python /convert báo lỗi: ${errText.slice(0, 240)}`);
         }
-
-        const files = await fs.readdir(tempDir);
-        const pdfFile = files.find((f) => f.toLowerCase().endsWith(".pdf"));
-        if (!pdfFile) {
-          throw new Error("Không tìm thấy tệp PDF được tạo ra.");
-        }
-        pdfBuffer = await fs.readFile(path.join(tempDir, pdfFile));
+        pdfBuffer = Buffer.from(await pyResp.arrayBuffer());
+        engine = pyResp.headers.get("x-pdf-engine") || "python-fastapi";
       } else {
-        console.log(`[API convert-doc] Converting ${filename} (${req.file.size} bytes) using built-in Node PDF engine...`);
-        pdfBuffer = await convertWordBufferToPdfFallback(req.file.buffer, req.file.originalname);
+        // 2. Direct local LibreOffice Headless subprocess if installed
+        const sofficeBin = await findSofficeBinary();
+        if (sofficeBin) {
+          console.log(`[API /convert] Converting ${filename} (${req.file.size} bytes) using ${sofficeBin}...`);
+          tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "word-to-pdf-"));
+          const ext = filename.endsWith(".docx") ? ".docx" : ".doc";
+          const inputPath = path.join(tempDir, `document${ext}`);
+          await fs.writeFile(inputPath, req.file.buffer);
+
+          const convertResult = await new Promise<{ code: number; stderr: string }>((resolve, reject) => {
+            const proc = spawn(sofficeBin, [
+              "--headless",
+              "--convert-to",
+              "pdf",
+              "--outdir",
+              tempDir!,
+              inputPath,
+            ]);
+            let stderr = "";
+            const timer = setTimeout(() => {
+              proc.kill("SIGKILL");
+              reject(new Error("Quá thời gian chuyển đổi tài liệu (90 giây)."));
+            }, 90000);
+
+            proc.stderr.on("data", (chunk) => {
+              stderr += chunk.toString();
+            });
+            proc.on("error", (err) => {
+              clearTimeout(timer);
+              reject(err);
+            });
+            proc.on("close", (code) => {
+              clearTimeout(timer);
+              resolve({ code: code ?? 1, stderr });
+            });
+          });
+
+          if (convertResult.code !== 0) {
+            throw new Error(`LibreOffice báo lỗi: ${convertResult.stderr.slice(0, 200)}`);
+          }
+
+          const files = await fs.readdir(tempDir);
+          const pdfFile = files.find((f) => f.toLowerCase().endsWith(".pdf"));
+          if (!pdfFile) {
+            throw new Error("Không tìm thấy tệp PDF được tạo ra.");
+          }
+          pdfBuffer = await fs.readFile(path.join(tempDir, pdfFile));
+          engine = "libreoffice";
+        } else {
+          // 3. Built-in Node.js vector PDF engine fallback
+          console.log(`[API /convert] Converting ${filename} (${req.file.size} bytes) using built-in Node PDF engine...`);
+          pdfBuffer = await convertWordBufferToPdfFallback(req.file.buffer, req.file.originalname);
+        }
       }
 
-      console.log(`[API convert-doc] Conversion successful, returning PDF (${pdfBuffer.byteLength} bytes).`);
+      const encoded = encodeURIComponent(req.file.originalname.replace(/\.docx?$/i, "") + ".pdf");
       res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("X-PDF-Engine", engine);
       res.setHeader(
         "Content-Disposition",
-        `attachment; filename="${encodeURIComponent(req.file.originalname.replace(/\.docx?$/i, ""))}.pdf"`
+        `attachment; filename="document.pdf"; filename*=UTF-8''${encoded}`
       );
       res.send(pdfBuffer);
     } catch (error: any) {
-      console.error("[API convert-doc] Error converting document:", error);
+      console.error("[API /convert] Error converting document:", error);
       res.status(500).json({ error: `Lỗi chuyển đổi tài liệu: ${error.message || error}` });
     } finally {
       if (tempDir) {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }
     }
-  });
+  };
+
+  // Expose both /convert and /api/convert-doc
+  app.post("/convert", upload.single("file"), handleConvertWordToPdf);
+  app.post("/api/convert-doc", upload.single("file"), handleConvertWordToPdf);
 
   // High-fidelity image rotation preserving original dimensions, DPI & quality
   app.post("/api/rotate-image", upload.single("file"), async (req, res) => {
