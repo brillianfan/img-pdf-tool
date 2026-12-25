@@ -1500,7 +1500,7 @@ export default function App() {
           <p className="text-lg text-slate-500 max-w-2xl mx-auto">
             Bộ công cụ thông minh cho văn phòng
           </p>
-          <p className="text-sm text-slate-400 mt-2 font-medium tracking-widest uppercase">V.2.0.6 • Cập nhật 16/12/2026 • Bản cây nhà lá vườn</p>
+          <p className="text-sm text-slate-400 mt-2 font-medium tracking-widest uppercase">V.2.0.6a • Cập nhật 25/12/2026 • Bản cây nhà lá vườn</p>
         </motion.div>
       </header>
 
@@ -2220,8 +2220,8 @@ export default function App() {
                   </div>
                   <div className="bg-slate-50 p-4 rounded-xl text-left">
                     <div className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Phiên bản</div>
-                    <div className="text-slate-700 font-bold">V.2.0.6 - Bản cây nhà lá vườn</div>
-                    <div className="text-xs text-slate-500 mt-1">Ngày phát hành: 16/12/2026</div>
+                    <div className="text-slate-700 font-bold">V.2.0.6a - Bản cây nhà lá vườn</div>
+                    <div className="text-xs text-slate-500 mt-1">Ngày phát hành: 25/12/2026</div>
                   </div>
                   <a 
                     href="https://fb.com/minhtri.pham.1997" 

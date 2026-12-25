@@ -563,7 +563,10 @@ export const WordToPdfModal: React.FC<WordToPdfModalProps> = ({
                 {isEngineReady && wasmState.fontsLoaded > 0 && (
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span>Đã nạp {wasmState.fontsLoaded} font khớp gốc (Tinos, Arimo, Cousine, Roboto + Carlito)</span>
+                    <span className="leading-snug">
+                      Đã nạp {wasmState.fontsLoaded} tệp font đầy đủ tiếng Việt
+                      {wasmState.fontFamiliesSummary ? ` (${wasmState.fontFamiliesSummary})` : ''}
+                    </span>
                   </div>
                 )}
               </div>

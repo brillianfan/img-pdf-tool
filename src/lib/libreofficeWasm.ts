@@ -1,3 +1,5 @@
+import { fetchLocalFontsManifest, type LocalFontEntry } from './localFonts';
+
 /**
  * Client-side LibreOffice WebAssembly engine (via official ZetaOffice CDN + zetajs).
  * Runs 100% inside the browser using MEMFS virtual filesystem and UNO writer_pdf_Export
@@ -13,6 +15,7 @@ export interface WasmEngineState {
   detailText: string;
   error: string | null;
   fontsLoaded: number;
+  fontFamiliesSummary: string;
   crossOriginIsolated: boolean;
   inIframe: boolean;
 }
@@ -20,117 +23,115 @@ export interface WasmEngineState {
 const SOFFICE_CDN_BASE = 'https://cdn.zetaoffice.net/zetaoffice_latest/';
 const INIT_LOADING_MESSAGE = 'Đang khởi tạo bộ máy xử lý tài liệu (chỉ tải lần đầu)...';
 
-// Metric-compatible full-Vietnamese Unicode TTF fonts bundled under /public/fonts/vn/ (~5.0 MB total).
-// Mounted under /usr/share/fonts/truetype/vn-metrics (NOT /instdir/share/fonts/truetype) so they
-// never collide with files unpacked from soffice.data during Emscripten's preRun (which throws EEXIST).
-// All 16 fonts verified 0 missing Vietnamese glyphs:
-//   - Tinos   = 100% metric-identical to Times New Roman
-//   - Arimo   = 100% metric-identical to Arial
-//   - Cousine = 100% metric-identical to Courier New
-//   - Roboto  = exact Roboto
-//   - Carlito = already in soffice.data (100% metric-identical to Calibri, 0 missing VN glyphs)
-const VIETNAMESE_FONT_FILES = [
-  'Tinos-Regular.ttf',
-  'Tinos-Bold.ttf',
-  'Tinos-Italic.ttf',
-  'Tinos-BoldItalic.ttf',
-  'Arimo-Regular.ttf',
-  'Arimo-Bold.ttf',
-  'Arimo-Italic.ttf',
-  'Arimo-BoldItalic.ttf',
-  'Cousine-Regular.ttf',
-  'Cousine-Bold.ttf',
-  'Cousine-Italic.ttf',
-  'Cousine-BoldItalic.ttf',
-  'Roboto-Regular.ttf',
-  'Roboto-Bold.ttf',
-  'Roboto-Italic.ttf',
-  'Roboto-BoldItalic.ttf',
-] as const;
-
-// Use <match target="pattern"> with mode="assign" binding="strong" (at 99-vietnamese-metrics.conf,
-// running after 30-metric-aliases.conf and fc_local.conf) so Word fonts map directly to exact
-// metric-compatible full-Vietnamese equivalents instead of Noto Serif/Sans or incomplete Caladea.
-function buildFontRule(sourceFamilies: string[], targetFamily: string): string {
-  return sourceFamilies
-    .map(
-      (family) => `  <match target="pattern">
-    <test qual="any" name="family" ignore-blanks="true">
-      <string>${family}</string>
-    </test>
-    <edit name="family" mode="assign" binding="strong">
-      <string>${targetFamily}</string>
-    </edit>
-  </match>`
-    )
-    .join('\n');
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
-const VIETNAMESE_FONTCONFIG_XML = `<?xml version="1.0"?>
+function buildFontRule(sourceFamily: string, targetFamily: string): string {
+  return `  <match target="pattern">
+    <test qual="any" name="family" ignore-blanks="true">
+      <string>${escapeXml(sourceFamily)}</string>
+    </test>
+    <edit name="family" mode="assign" binding="strong">
+      <string>${escapeXml(targetFamily)}</string>
+    </edit>
+  </match>`;
+}
+
+/**
+ * Generates fontconfig rules dynamically based on which complete Vietnamese font families
+ * are actually loaded in /public/fonts/vn/. Never overrides a real uploaded font family!
+ */
+function buildDynamicFontconfigXml(completeFamiliesLower: Set<string>): string {
+  const hasReal = (fam: string) => completeFamiliesLower.has(fam.toLowerCase());
+  const pick = (candidates: string[], fallback: string) =>
+    candidates.find((c) => hasReal(c)) ?? fallback;
+
+  const serifTarget = pick(['Times New Roman', 'Tinos'], 'Noto Serif');
+  const sansTarget = pick(['Arial', 'Arimo'], 'Noto Sans');
+  const monoTarget = pick(['Courier New', 'Cousine'], 'Liberation Mono');
+  const calibriTarget = hasReal('Calibri') ? 'Calibri' : 'Carlito';
+
+  const rules: string[] = [];
+  const addFallbackIfMissing = (sources: string[], target: string) => {
+    for (const src of sources) {
+      if (hasReal(src)) continue; // Keep user's real complete Vietnamese font untouched
+      if (src.toLowerCase() === target.toLowerCase()) continue;
+      rules.push(buildFontRule(src, target));
+    }
+  };
+
+  addFallbackIfMissing(
+    [
+      'Times New Roman',
+      'TimesNewRomanPSMT',
+      'Times New Roman PS',
+      'Times',
+      'Cambria',
+      'Georgia',
+      'Palatino Linotype',
+      'Palatino',
+      'Book Antiqua',
+      'Bookman Old Style',
+      'Garamond',
+    ],
+    serifTarget
+  );
+
+  addFallbackIfMissing(
+    [
+      'Arial',
+      'ArialMT',
+      'Helvetica',
+      'Tahoma',
+      'Verdana',
+      'Segoe UI',
+      'Aptos',
+      'Trebuchet MS',
+    ],
+    sansTarget
+  );
+
+  addFallbackIfMissing(['Calibri', 'Calibri Light'], calibriTarget);
+  addFallbackIfMissing(['Courier New', 'CourierNewPSMT', 'Courier', 'Consolas'], monoTarget);
+
+  if (hasReal('Roboto')) {
+    // Real Roboto loaded — no substitution needed
+  } else {
+    rules.push(buildFontRule('Roboto', sansTarget));
+  }
+
+  return `<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
   <dir>/usr/share/fonts/truetype/vn-metrics</dir>
 
-  <!-- Times New Roman & classic serif -> Tinos (metric-identical, full Vietnamese) -->
-${buildFontRule(
-  [
-    'Times New Roman',
-    'TimesNewRomanPSMT',
-    'Times New Roman PS',
-    'Times',
-    'Cambria',
-    'Georgia',
-    'Palatino Linotype',
-    'Palatino',
-    'Book Antiqua',
-    'Bookman Old Style',
-    'Garamond',
-  ],
-  'Tinos'
-)}
+${rules.join('\n\n')}
 
-  <!-- Arial & common sans-serif -> Arimo (metric-identical, full Vietnamese) -->
-${buildFontRule(
-  [
-    'Arial',
-    'ArialMT',
-    'Helvetica',
-    'Tahoma',
-    'Verdana',
-    'Segoe UI',
-    'Aptos',
-    'Trebuchet MS',
-  ],
-  'Arimo'
-)}
-
-  <!-- Calibri -> Carlito (bundled in soffice.data, metric-identical, full Vietnamese) -->
-${buildFontRule(['Calibri', 'Calibri Light'], 'Carlito')}
-
-  <!-- Courier New & monospace -> Cousine (metric-identical, full Vietnamese) -->
-${buildFontRule(['Courier New', 'CourierNewPSMT', 'Courier', 'Consolas'], 'Cousine')}
-
-  <!-- Roboto -> exact Roboto (full Vietnamese) -->
-${buildFontRule(['Roboto'], 'Roboto')}
-
-  <!-- Generic fallbacks -->
   <alias>
     <family>serif</family>
-    <prefer><family>Tinos</family></prefer>
+    <prefer><family>${escapeXml(serifTarget)}</family></prefer>
   </alias>
   <alias>
     <family>sans-serif</family>
-    <prefer><family>Arimo</family></prefer>
+    <prefer><family>${escapeXml(sansTarget)}</family></prefer>
   </alias>
   <alias>
     <family>monospace</family>
-    <prefer><family>Cousine</family></prefer>
+    <prefer><family>${escapeXml(monoTarget)}</family></prefer>
   </alias>
 </fontconfig>
 `;
+}
 
 interface LoadedFont {
   filename: string;
+  memfsName: string;
+  family: string;
   data: Uint8Array;
 }
 
@@ -173,6 +174,7 @@ let currentState: WasmEngineState = {
   detailText: '',
   error: null,
   fontsLoaded: 0,
+  fontFamiliesSummary: '',
   crossOriginIsolated: typeof window !== 'undefined' ? Boolean(window.crossOriginIsolated) : false,
   inIframe: detectInIframe(),
 };
@@ -234,23 +236,51 @@ function formatMB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-async function loadVietnameseFonts(): Promise<LoadedFont[]> {
+function sanitizeMemfsFilename(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+async function loadVietnameseFonts(): Promise<{
+  fonts: LoadedFont[];
+  completeFamiliesLower: Set<string>;
+  familyDisplayNames: string[];
+}> {
+  const manifest: LocalFontEntry[] = await fetchLocalFontsManifest();
+  // Only load fonts with full Vietnamese coverage (missingVnCount === 0).
+  // Skip redundant metric-clone fallbacks when the real font is present? Keep Tinos/Arimo/Cousine
+  // since Tinos matches Times New Roman metrics and Cambria falls back to Tinos cleanly.
+  const eligible = manifest.filter((entry) => entry.missingVnCount === 0);
+
   const results = await Promise.allSettled(
-    VIETNAMESE_FONT_FILES.map(async (filename) => {
-      const res = await fetch(`/fonts/vn/${filename}`);
-      if (!res.ok) throw new Error(`Font ${filename} HTTP ${res.status}`);
+    eligible.map(async (entry) => {
+      const res = await fetch(entry.url);
+      if (!res.ok) throw new Error(`Font ${entry.filename} HTTP ${res.status}`);
       const buf = await res.arrayBuffer();
-      return { filename, data: new Uint8Array(buf) };
+      return {
+        filename: entry.filename,
+        memfsName: sanitizeMemfsFilename(entry.filename),
+        family: entry.family,
+        data: new Uint8Array(buf),
+      };
     })
   );
 
-  const loaded: LoadedFont[] = [];
+  const fonts: LoadedFont[] = [];
+  const completeFamiliesLower = new Set<string>();
+  const familyMap = new Map<string, string>();
   for (const r of results) {
     if (r.status === 'fulfilled') {
-      loaded.push(r.value);
+      fonts.push(r.value);
+      const key = r.value.family.toLowerCase();
+      completeFamiliesLower.add(key);
+      if (!familyMap.has(key)) familyMap.set(key, r.value.family);
     }
   }
-  return loaded;
+  return {
+    fonts,
+    completeFamiliesLower,
+    familyDisplayNames: Array.from(familyMap.values()),
+  };
 }
 
 function ensureHiddenCanvas(): HTMLCanvasElement {
@@ -341,7 +371,11 @@ function writeMemfsFileSafe(
   }
 }
 
-function injectVietnameseFontConfig(mod: Record<string, unknown>, fonts: LoadedFont[]) {
+function injectVietnameseFontConfig(
+  mod: Record<string, unknown>,
+  fonts: LoadedFont[],
+  completeFamiliesLower: Set<string>
+) {
   const FS = window.FS || (mod.FS as Window['FS'] | undefined);
   const createPath =
     typeof mod.FS_createPath === 'function'
@@ -361,7 +395,7 @@ function injectVietnameseFontConfig(mod: Record<string, unknown>, fonts: LoadedF
 
   if (!FS && !createDataFile) return;
 
-  // IMPORTANT: Write ONLY to /usr/share/fonts/truetype/vn-metrics and 99-vietnamese-metrics.conf.
+  // Write ONLY to /usr/share/fonts/truetype/vn-metrics and 99-vietnamese-metrics.conf.
   // Neither exists in soffice.data, preventing EEXIST crashes in Emscripten's DataRequest.finish().
   const fontDir = '/usr/share/fonts/truetype/vn-metrics';
   const confDir = '/instdir/share/fontconfig/conf.d';
@@ -370,16 +404,17 @@ function injectVietnameseFontConfig(mod: Record<string, unknown>, fonts: LoadedF
   ensureDir(FS, confDir, createPath);
 
   for (const font of fonts) {
-    writeMemfsFileSafe(FS, createDataFile, fontDir, font.filename, font.data);
+    writeMemfsFileSafe(FS, createDataFile, fontDir, font.memfsName, font.data);
   }
 
   const encoder = new TextEncoder();
+  const dynamicXml = buildDynamicFontconfigXml(completeFamiliesLower);
   writeMemfsFileSafe(
     FS,
     createDataFile,
     confDir,
     '99-vietnamese-metrics.conf',
-    encoder.encode(VIETNAMESE_FONTCONFIG_XML)
+    encoder.encode(dynamicXml)
   );
 }
 
@@ -450,14 +485,17 @@ export function initLibreOfficeWasm(): Promise<void> {
     });
 
     try {
-      // 1. Load Vietnamese Unicode fonts (~4.4 MB from same-origin /fonts/vn/)
-      const loadedFonts = await loadVietnameseFonts();
+      // 1. Dynamically discover & load all complete Vietnamese fonts from /public/fonts/vn/
+      const { fonts: loadedFonts, completeFamiliesLower, familyDisplayNames } =
+        await loadVietnameseFonts();
+      const summary = familyDisplayNames.join(', ');
       emitState({
         phase: 'loading',
         progress: 12,
         statusText: INIT_LOADING_MESSAGE,
-        detailText: `Đã nạp ${loadedFonts.length} font tiếng Việt • Đang kết nối CDN ZetaOffice...`,
+        detailText: `Đã nạp ${loadedFonts.length} font (${familyDisplayNames.length} họ) • Đang kết nối CDN ZetaOffice...`,
         fontsLoaded: loadedFonts.length,
+        fontFamiliesSummary: summary,
       });
 
       const canvas = ensureHiddenCanvas();
@@ -473,7 +511,7 @@ export function initLibreOfficeWasm(): Promise<void> {
 
       const preRunHooks: Array<() => void> = [
         () => {
-          injectVietnameseFontConfig(mod, loadedFonts);
+          injectVietnameseFontConfig(mod, loadedFonts, completeFamiliesLower);
         },
       ];
 
@@ -649,9 +687,10 @@ export function initLibreOfficeWasm(): Promise<void> {
         phase: 'ready',
         progress: 100,
         statusText: 'Bộ máy LibreOffice WebAssembly đã sẵn sàng (100% trên trình duyệt).',
-        detailText: `Đã nạp ${loadedFonts.length} font tiếng Việt khớp kích thước gốc (Tinos/Times New Roman, Arimo/Arial, Cousine/Courier New, Roboto + Carlito/Calibri).`,
+        detailText: `Đã nạp ${loadedFonts.length} tệp font tiếng Việt (${summary}).`,
         error: null,
         fontsLoaded: loadedFonts.length,
+        fontFamiliesSummary: summary,
       });
     } catch (err: any) {
       initPromise = null;

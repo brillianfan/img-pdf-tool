@@ -1,0 +1,382 @@
+[
+  {
+    "filename": "Arimo-Bold.ttf",
+    "url": "/fonts/vn/Arimo-Bold.ttf",
+    "family": "Arimo",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 316668
+  },
+  {
+    "filename": "Arimo-BoldItalic.ttf",
+    "url": "/fonts/vn/Arimo-BoldItalic.ttf",
+    "family": "Arimo",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 339928
+  },
+  {
+    "filename": "Arimo-Italic.ttf",
+    "url": "/fonts/vn/Arimo-Italic.ttf",
+    "family": "Arimo",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 338536
+  },
+  {
+    "filename": "Arimo-Regular.ttf",
+    "url": "/fonts/vn/Arimo-Regular.ttf",
+    "family": "Arimo",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 316132
+  },
+  {
+    "filename": "Cousine-Bold.ttf",
+    "url": "/fonts/vn/Cousine-Bold.ttf",
+    "family": "Cousine",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 289100
+  },
+  {
+    "filename": "Cousine-BoldItalic.ttf",
+    "url": "/fonts/vn/Cousine-BoldItalic.ttf",
+    "family": "Cousine",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 298760
+  },
+  {
+    "filename": "Cousine-Italic.ttf",
+    "url": "/fonts/vn/Cousine-Italic.ttf",
+    "family": "Cousine",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 297280
+  },
+  {
+    "filename": "Cousine-Regular.ttf",
+    "url": "/fonts/vn/Cousine-Regular.ttf",
+    "family": "Cousine",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 288156
+  },
+  {
+    "filename": "Roboto-Bold.ttf",
+    "url": "/fonts/vn/Roboto-Bold.ttf",
+    "family": "Roboto",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 124292
+  },
+  {
+    "filename": "Roboto-BoldItalic.ttf",
+    "url": "/fonts/vn/Roboto-BoldItalic.ttf",
+    "family": "Roboto",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 128772
+  },
+  {
+    "filename": "Roboto-Italic.ttf",
+    "url": "/fonts/vn/Roboto-Italic.ttf",
+    "family": "Roboto",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 127988
+  },
+  {
+    "filename": "Roboto-Regular.ttf",
+    "url": "/fonts/vn/Roboto-Regular.ttf",
+    "family": "Roboto",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 123720
+  },
+  {
+    "filename": "SVN-Times New Roman 2 bold italic.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman%202%20bold%20italic.ttf",
+    "family": "SVN-Times New Roman 2",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 88348
+  },
+  {
+    "filename": "SVN-Times New Roman 2 bold.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman%202%20bold.ttf",
+    "family": "SVN-Times New Roman 2",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 90728
+  },
+  {
+    "filename": "SVN-Times New Roman 2 italic.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman%202%20italic.ttf",
+    "family": "SVN-Times New Roman 2",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 87040
+  },
+  {
+    "filename": "SVN-Times New Roman 2.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman%202.ttf",
+    "family": "SVN-Times New Roman 2",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 88328
+  },
+  {
+    "filename": "SVN-Times New Roman Bold Italic.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman%20Bold%20Italic.ttf",
+    "family": "SVN-Times New Roman",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 84132
+  },
+  {
+    "filename": "SVN-Times New Roman Bold.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman%20Bold.ttf",
+    "family": "SVN-Times New Roman",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 92204
+  },
+  {
+    "filename": "SVN-Times New Roman Italic.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman%20Italic.ttf",
+    "family": "SVN-Times New Roman",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 87628
+  },
+  {
+    "filename": "SVN-Times New Roman.ttf",
+    "url": "/fonts/vn/SVN-Times%20New%20Roman.ttf",
+    "family": "SVN-Times New Roman",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 89656
+  },
+  {
+    "filename": "Tinos-Bold.ttf",
+    "url": "/fonts/vn/Tinos-Bold.ttf",
+    "family": "Tinos",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 582100
+  },
+  {
+    "filename": "Tinos-BoldItalic.ttf",
+    "url": "/fonts/vn/Tinos-BoldItalic.ttf",
+    "family": "Tinos",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 562304
+  },
+  {
+    "filename": "Tinos-Italic.ttf",
+    "url": "/fonts/vn/Tinos-Italic.ttf",
+    "family": "Tinos",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 548440
+  },
+  {
+    "filename": "Tinos-Regular.ttf",
+    "url": "/fonts/vn/Tinos-Regular.ttf",
+    "family": "Tinos",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 507368
+  },
+  {
+    "filename": "arial.ttf",
+    "url": "/fonts/vn/arial.ttf",
+    "family": "Arial",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 766656
+  },
+  {
+    "filename": "arialbd.ttf",
+    "url": "/fonts/vn/arialbd.ttf",
+    "family": "Arial",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 744556
+  },
+  {
+    "filename": "arialbi.ttf",
+    "url": "/fonts/vn/arialbi.ttf",
+    "family": "Arial",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 551824
+  },
+  {
+    "filename": "ariali.ttf",
+    "url": "/fonts/vn/ariali.ttf",
+    "family": "Arial",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 546536
+  },
+  {
+    "filename": "cour.ttf",
+    "url": "/fonts/vn/cour.ttf",
+    "family": "Courier New",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 690208
+  },
+  {
+    "filename": "courbd.ttf",
+    "url": "/fonts/vn/courbd.ttf",
+    "family": "Courier New",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 697096
+  },
+  {
+    "filename": "courbi.ttf",
+    "url": "/fonts/vn/courbi.ttf",
+    "family": "Courier New",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 503460
+  },
+  {
+    "filename": "couri.ttf",
+    "url": "/fonts/vn/couri.ttf",
+    "family": "Courier New",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 0,
+    "size": 593740
+  },
+  {
+    "filename": "tahoma.ttf",
+    "url": "/fonts/vn/tahoma.ttf",
+    "family": "Tahoma",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 675860
+  },
+  {
+    "filename": "tahomabd.ttf",
+    "url": "/fonts/vn/tahomabd.ttf",
+    "family": "Tahoma",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 0,
+    "size": 624672
+  },
+  {
+    "filename": "trebuc.ttf",
+    "url": "/fonts/vn/trebuc.ttf",
+    "family": "Trebuchet MS",
+    "subfamily": "Regular",
+    "weight": 400,
+    "style": "normal",
+    "missingVnCount": 92,
+    "size": 136172
+  },
+  {
+    "filename": "trebucbd.ttf",
+    "url": "/fonts/vn/trebucbd.ttf",
+    "family": "Trebuchet MS",
+    "subfamily": "Bold",
+    "weight": 700,
+    "style": "normal",
+    "missingVnCount": 92,
+    "size": 126376
+  },
+  {
+    "filename": "trebucbi.ttf",
+    "url": "/fonts/vn/trebucbi.ttf",
+    "family": "Trebuchet MS",
+    "subfamily": "Bold Italic",
+    "weight": 700,
+    "style": "italic",
+    "missingVnCount": 92,
+    "size": 133716
+  },
+  {
+    "filename": "trebucit.ttf",
+    "url": "/fonts/vn/trebucit.ttf",
+    "family": "Trebuchet MS",
+    "subfamily": "Italic",
+    "weight": 400,
+    "style": "italic",
+    "missingVnCount": 92,
+    "size": 141836
+  }
+]

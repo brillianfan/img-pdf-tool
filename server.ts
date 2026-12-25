@@ -11,6 +11,7 @@ import os from "os";
 import sharp from "sharp";
 import { findChromiumBinary, findSofficeBinary, renderHtmlToPdf } from "./server/htmlToPdf.ts";
 import { convertWordBufferToPdfFallback } from "./server/docxFallbackPdf.ts";
+import { scanLocalFontsManifest } from "./server/fontsManifest.ts";
 
 dotenv.config();
 
@@ -53,6 +54,18 @@ async function startServer() {
       return false;
     }
   }
+
+  // Dynamic local fonts manifest for LibreOffice WASM & Live Preview
+  app.get("/api/fonts-manifest", async (_req, res) => {
+    try {
+      const fonts = await scanLocalFontsManifest();
+      res.setHeader("Cache-Control", "no-store");
+      res.json(fonts);
+    } catch (err: any) {
+      console.error("[API fonts-manifest] Error scanning fonts:", err);
+      res.status(500).json({ error: "Không thể quét danh sách font chữ nội bộ." });
+    }
+  });
 
   // Health check
   app.get("/api/health", async (req, res) => {

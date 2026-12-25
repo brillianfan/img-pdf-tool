@@ -1,4 +1,5 @@
 import { renderAsync } from "docx-preview";
+import { fetchLocalFontsManifest, buildLocalFontsCss } from "./localFonts";
 
 export interface RenderedDocxPayload {
   html: string;
@@ -87,7 +88,10 @@ function normalizeEmbeddedFonts(css: string): {
   return { css: normalized, embeddedFonts: Array.from(fontSet), embeddedSlots };
 }
 
-function buildVietnameseFontFallbackCss(embeddedSlots: Set<string>): string {
+function buildVietnameseFontFallbackCss(
+  embeddedSlots: Set<string>,
+  coveredLocalFamilies: Set<string> = new Set()
+): string {
   const aliasGroups: Array<{ names: string[]; locals: string[] }> = [
     {
       names: ["Times New Roman", "Times", "Cambria", "Georgia", "Palatino Linotype", "Palatino", "Book Antiqua", "Bookman Old Style", "Garamond"],
@@ -114,6 +118,7 @@ function buildVietnameseFontFallbackCss(embeddedSlots: Set<string>): string {
   const rules: string[] = [];
   for (const group of aliasGroups) {
     for (const name of group.names) {
+      if (coveredLocalFamilies.has(name.toLowerCase())) continue;
       for (const weight of ["400", "700"]) {
         for (const style of ["normal", "italic"]) {
           const key = `${name.toLowerCase()}|${weight}|${style}`;
@@ -300,7 +305,10 @@ export async function renderDocxToPreviewPayload(
       .map((s) => s.textContent ?? "")
       .join("\n");
     const { css: normalizedCss, embeddedFonts, embeddedSlots } = normalizeEmbeddedFonts(rawCss);
-    const fallbackFontCss = buildVietnameseFontFallbackCss(embeddedSlots);
+    const localManifest = await fetchLocalFontsManifest().catch(() => []);
+    const { css: localFontCss, coveredFamilies } = buildLocalFontsCss(localManifest, embeddedSlots);
+    const aliasFallbackCss = buildVietnameseFontFallbackCss(embeddedSlots, coveredFamilies);
+    const fallbackFontCss = [localFontCss, aliasFallbackCss].filter(Boolean).join("\n");
     const html = bodyContainer.innerHTML;
 
     if (!html.trim()) {
