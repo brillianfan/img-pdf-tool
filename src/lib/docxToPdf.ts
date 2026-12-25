@@ -21,7 +21,7 @@ let cachedCaps: BackendCapabilities | null = null;
 const CAPS_TTL_MS = 60_000;
 
 const GOOGLE_FONTS_HREF =
-  "https://fonts.googleapis.com/css2?family=Arimo:ital,wght@0,400;0,700;1,400;1,700&family=Noto+Sans:ital,wght@0,400;0,700;1,400;1,700&family=Noto+Serif:ital,wght@0,400;0,700;1,400;1,700&family=Roboto:ital,wght@0,400;0,700;1,400;1,700&family=Tinos:ital,wght@0,400;0,700;1,400;1,700&display=swap";
+  "https://fonts.googleapis.com/css2?family=Arimo:ital,wght@0,400;0,700;1,400;1,700&family=Cousine:ital,wght@0,400;0,700;1,400;1,700&family=Noto+Sans:ital,wght@0,400;0,700;1,400;1,700&family=Noto+Serif:ital,wght@0,400;0,700;1,400;1,700&family=Roboto:ital,wght@0,400;0,700;1,400;1,700&family=Tinos:ital,wght@0,400;0,700;1,400;1,700&display=swap";
 
 async function getBackendCapabilities(): Promise<BackendCapabilities> {
   if (cachedCaps && Date.now() - cachedCaps.checkedAt < CAPS_TTL_MS) {
@@ -90,16 +90,24 @@ function normalizeEmbeddedFonts(css: string): {
 function buildVietnameseFontFallbackCss(embeddedSlots: Set<string>): string {
   const aliasGroups: Array<{ names: string[]; locals: string[] }> = [
     {
-      names: ["Times New Roman", "Times", "Cambria", "Georgia", "Palatino", "Book Antiqua", "Garamond"],
+      names: ["Times New Roman", "Times", "Cambria", "Georgia", "Palatino Linotype", "Palatino", "Book Antiqua", "Bookman Old Style", "Garamond"],
       locals: ['local("Times New Roman")', 'local("Tinos")', 'local("Noto Serif")'],
     },
     {
-      names: ["Arial", "Helvetica", "Calibri", "Calibri Light", "Tahoma", "Verdana", "Segoe UI", "Aptos"],
+      names: ["Arial", "Helvetica", "Tahoma", "Verdana", "Segoe UI", "Aptos", "Trebuchet MS"],
       locals: ['local("Arial")', 'local("Arimo")', 'local("Noto Sans")'],
     },
     {
+      names: ["Calibri", "Calibri Light"],
+      locals: ['local("Calibri")', 'local("Carlito")', 'local("Arimo")', 'local("Noto Sans")'],
+    },
+    {
+      names: ["Courier New", "Courier", "Consolas"],
+      locals: ['local("Courier New")', 'local("Cousine")'],
+    },
+    {
       names: ["Roboto"],
-      locals: ['local("Roboto")', 'local("Noto Sans")'],
+      locals: ['local("Roboto")', 'local("Arimo")', 'local("Noto Sans")'],
     },
   ];
 

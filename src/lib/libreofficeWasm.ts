@@ -20,100 +20,111 @@ export interface WasmEngineState {
 const SOFFICE_CDN_BASE = 'https://cdn.zetaoffice.net/zetaoffice_latest/';
 const INIT_LOADING_MESSAGE = 'Đang khởi tạo bộ máy xử lý tài liệu (chỉ tải lần đầu)...';
 
-// Full Vietnamese Unicode TTF fonts bundled under /public/fonts/vn/ (0 missing diacritics).
-// Mounted under /usr/share/fonts/truetype/noto (NOT /instdir/share/fonts/truetype) so they
+// Metric-compatible full-Vietnamese Unicode TTF fonts bundled under /public/fonts/vn/ (~5.0 MB total).
+// Mounted under /usr/share/fonts/truetype/vn-metrics (NOT /instdir/share/fonts/truetype) so they
 // never collide with files unpacked from soffice.data during Emscripten's preRun (which throws EEXIST).
+// All 16 fonts verified 0 missing Vietnamese glyphs:
+//   - Tinos   = 100% metric-identical to Times New Roman
+//   - Arimo   = 100% metric-identical to Arial
+//   - Cousine = 100% metric-identical to Courier New
+//   - Roboto  = exact Roboto
+//   - Carlito = already in soffice.data (100% metric-identical to Calibri, 0 missing VN glyphs)
 const VIETNAMESE_FONT_FILES = [
-  'NotoSans-Regular.ttf',
-  'NotoSans-Bold.ttf',
-  'NotoSans-Italic.ttf',
-  'NotoSans-BoldItalic.ttf',
-  'NotoSerif-Regular.ttf',
-  'NotoSerif-Bold.ttf',
-  'NotoSerif-Italic.ttf',
-  'NotoSerif-BoldItalic.ttf',
+  'Tinos-Regular.ttf',
+  'Tinos-Bold.ttf',
+  'Tinos-Italic.ttf',
+  'Tinos-BoldItalic.ttf',
+  'Arimo-Regular.ttf',
+  'Arimo-Bold.ttf',
+  'Arimo-Italic.ttf',
+  'Arimo-BoldItalic.ttf',
+  'Cousine-Regular.ttf',
+  'Cousine-Bold.ttf',
+  'Cousine-Italic.ttf',
+  'Cousine-BoldItalic.ttf',
+  'Roboto-Regular.ttf',
+  'Roboto-Bold.ttf',
+  'Roboto-Italic.ttf',
+  'Roboto-BoldItalic.ttf',
 ] as const;
 
-// Fontconfig substitution rules (placed at 99-vietnamese.conf, which does not exist in soffice.data)
-// so common Word fonts map cleanly to full-Vietnamese Noto Serif / Noto Sans inside LibreOffice WASM.
+// Use <match target="pattern"> with mode="assign" binding="strong" (at 99-vietnamese-metrics.conf,
+// running after 30-metric-aliases.conf and fc_local.conf) so Word fonts map directly to exact
+// metric-compatible full-Vietnamese equivalents instead of Noto Serif/Sans or incomplete Caladea.
+function buildFontRule(sourceFamilies: string[], targetFamily: string): string {
+  return sourceFamilies
+    .map(
+      (family) => `  <match target="pattern">
+    <test qual="any" name="family" ignore-blanks="true">
+      <string>${family}</string>
+    </test>
+    <edit name="family" mode="assign" binding="strong">
+      <string>${targetFamily}</string>
+    </edit>
+  </match>`
+    )
+    .join('\n');
+}
+
 const VIETNAMESE_FONTCONFIG_XML = `<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
-  <dir>/usr/share/fonts/truetype/noto</dir>
+  <dir>/usr/share/fonts/truetype/vn-metrics</dir>
 
-  <alias binding="strong">
-    <family>Times New Roman</family>
-    <prefer><family>Noto Serif</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Cambria</family>
-    <prefer><family>Noto Serif</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Georgia</family>
-    <prefer><family>Noto Serif</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Palatino Linotype</family>
-    <prefer><family>Noto Serif</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Book Antiqua</family>
-    <prefer><family>Noto Serif</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Liberation Serif</family>
-    <prefer><family>Noto Serif</family></prefer>
-  </alias>
+  <!-- Times New Roman & classic serif -> Tinos (metric-identical, full Vietnamese) -->
+${buildFontRule(
+  [
+    'Times New Roman',
+    'TimesNewRomanPSMT',
+    'Times New Roman PS',
+    'Times',
+    'Cambria',
+    'Georgia',
+    'Palatino Linotype',
+    'Palatino',
+    'Book Antiqua',
+    'Bookman Old Style',
+    'Garamond',
+  ],
+  'Tinos'
+)}
 
-  <alias binding="strong">
-    <family>Arial</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Calibri</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Calibri Light</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Aptos</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Roboto</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Tahoma</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Verdana</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Segoe UI</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Helvetica</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
-  <alias binding="strong">
-    <family>Liberation Sans</family>
-    <prefer><family>Noto Sans</family></prefer>
-  </alias>
+  <!-- Arial & common sans-serif -> Arimo (metric-identical, full Vietnamese) -->
+${buildFontRule(
+  [
+    'Arial',
+    'ArialMT',
+    'Helvetica',
+    'Tahoma',
+    'Verdana',
+    'Segoe UI',
+    'Aptos',
+    'Trebuchet MS',
+  ],
+  'Arimo'
+)}
 
+  <!-- Calibri -> Carlito (bundled in soffice.data, metric-identical, full Vietnamese) -->
+${buildFontRule(['Calibri', 'Calibri Light'], 'Carlito')}
+
+  <!-- Courier New & monospace -> Cousine (metric-identical, full Vietnamese) -->
+${buildFontRule(['Courier New', 'CourierNewPSMT', 'Courier', 'Consolas'], 'Cousine')}
+
+  <!-- Roboto -> exact Roboto (full Vietnamese) -->
+${buildFontRule(['Roboto'], 'Roboto')}
+
+  <!-- Generic fallbacks -->
   <alias>
     <family>serif</family>
-    <prefer><family>Noto Serif</family></prefer>
+    <prefer><family>Tinos</family></prefer>
   </alias>
   <alias>
     <family>sans-serif</family>
-    <prefer><family>Noto Sans</family></prefer>
+    <prefer><family>Arimo</family></prefer>
+  </alias>
+  <alias>
+    <family>monospace</family>
+    <prefer><family>Cousine</family></prefer>
   </alias>
 </fontconfig>
 `;
@@ -350,9 +361,9 @@ function injectVietnameseFontConfig(mod: Record<string, unknown>, fonts: LoadedF
 
   if (!FS && !createDataFile) return;
 
-  // IMPORTANT: Write ONLY to /usr/share/fonts/truetype/noto and 99-vietnamese.conf.
+  // IMPORTANT: Write ONLY to /usr/share/fonts/truetype/vn-metrics and 99-vietnamese-metrics.conf.
   // Neither exists in soffice.data, preventing EEXIST crashes in Emscripten's DataRequest.finish().
-  const fontDir = '/usr/share/fonts/truetype/noto';
+  const fontDir = '/usr/share/fonts/truetype/vn-metrics';
   const confDir = '/instdir/share/fontconfig/conf.d';
 
   ensureDir(FS, fontDir, createPath);
@@ -367,7 +378,7 @@ function injectVietnameseFontConfig(mod: Record<string, unknown>, fonts: LoadedF
     FS,
     createDataFile,
     confDir,
-    '99-vietnamese.conf',
+    '99-vietnamese-metrics.conf',
     encoder.encode(VIETNAMESE_FONTCONFIG_XML)
   );
 }
@@ -638,7 +649,7 @@ export function initLibreOfficeWasm(): Promise<void> {
         phase: 'ready',
         progress: 100,
         statusText: 'Bộ máy LibreOffice WebAssembly đã sẵn sàng (100% trên trình duyệt).',
-        detailText: `Đã nạp ${loadedFonts.length} font tiếng Việt Unicode (Noto Sans & Noto Serif).`,
+        detailText: `Đã nạp ${loadedFonts.length} font tiếng Việt khớp kích thước gốc (Tinos/Times New Roman, Arimo/Arial, Cousine/Courier New, Roboto + Carlito/Calibri).`,
         error: null,
         fontsLoaded: loadedFonts.length,
       });
