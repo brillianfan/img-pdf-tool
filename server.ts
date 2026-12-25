@@ -99,7 +99,12 @@ async function startServer() {
           return res.status(400).json({ error: "Không có nội dung HTML để kết xuất PDF." });
         }
 
-        const pdfBuffer = await renderHtmlToPdf({ html, css, title });
+        const pdfBuffer = await renderHtmlToPdf({
+          html,
+          css,
+          title,
+          customFonts: req.body?.customFonts,
+        });
         const encoded = encodeURIComponent(title.replace(/\.docx?$/i, "") + ".pdf");
         res.setHeader("Content-Type", "application/pdf");
         res.setHeader("X-PDF-Engine", "chromium-vector");

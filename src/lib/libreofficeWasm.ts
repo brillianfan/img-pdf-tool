@@ -1,4 +1,5 @@
 import { fetchLocalFontsManifest, type LocalFontEntry } from './localFonts';
+import { listUserFonts } from './userFonts';
 
 /**
  * Client-side LibreOffice WebAssembly engine (via official ZetaOffice CDN + zetajs).
@@ -51,7 +52,10 @@ function buildDynamicFontconfigXml(completeFamiliesLower: Set<string>): string {
   const pick = (candidates: string[], fallback: string) =>
     candidates.find((c) => hasReal(c)) ?? fallback;
 
-  const serifTarget = pick(['Times New Roman', 'Tinos'], 'Noto Serif');
+  const serifTarget = pick(
+    ['Times New Roman', 'SVN-Times New Roman', 'SVN-Times New Roman 2', 'Tinos'],
+    'Noto Serif'
+  );
   const sansTarget = pick(['Arial', 'Arimo'], 'Noto Sans');
   const monoTarget = pick(['Courier New', 'Cousine'], 'Liberation Mono');
   const calibriTarget = hasReal('Calibri') ? 'Calibri' : 'Carlito';
@@ -79,6 +83,9 @@ function buildDynamicFontconfigXml(completeFamiliesLower: Set<string>): string {
       'Book Antiqua',
       'Bookman Old Style',
       'Garamond',
+      'VNI-Times',
+      '.VnTime',
+      '.VnTimeH',
     ],
     serifTarget
   );
@@ -93,6 +100,9 @@ function buildDynamicFontconfigXml(completeFamiliesLower: Set<string>): string {
       'Segoe UI',
       'Aptos',
       'Trebuchet MS',
+      'VNI-Helve',
+      '.VnArial',
+      '.VnArialH',
     ],
     sansTarget
   );
@@ -138,7 +148,10 @@ function buildRegistryModificationsXcu(completeFamiliesLower: Set<string>): stri
   const pick = (candidates: string[], fallback: string) =>
     candidates.find((c) => hasReal(c)) ?? fallback;
 
-  const serifTarget = pick(['Times New Roman', 'Tinos'], 'Noto Serif');
+  const serifTarget = pick(
+    ['Times New Roman', 'SVN-Times New Roman', 'SVN-Times New Roman 2', 'Tinos'],
+    'Noto Serif'
+  );
   const sansTarget = pick(['Arial', 'Arimo'], 'Noto Sans');
   const monoTarget = pick(['Courier New', 'Cousine'], 'Liberation Mono');
   const calibriTarget = hasReal('Calibri') ? 'Calibri' : 'Carlito';
@@ -164,6 +177,9 @@ function buildRegistryModificationsXcu(completeFamiliesLower: Set<string>): stri
     'Book Antiqua',
     'Bookman Old Style',
     'Garamond',
+    'VNI-Times',
+    '.VnTime',
+    '.VnTimeH',
   ]) {
     addPair(fam, serifTarget);
   }
@@ -178,6 +194,9 @@ function buildRegistryModificationsXcu(completeFamiliesLower: Set<string>): stri
     'Aptos',
     'Trebuchet MS',
     'Trebuchet',
+    'VNI-Helve',
+    '.VnArial',
+    '.VnArialH',
   ]) {
     addPair(fam, sansTarget);
   }
@@ -334,11 +353,11 @@ async function loadVietnameseFonts(): Promise<{
   completeFamiliesLower: Set<string>;
   familyDisplayNames: string[];
 }> {
-  const manifest: LocalFontEntry[] = await fetchLocalFontsManifest();
-  // Only load fonts with full Vietnamese coverage (missingVnCount === 0).
-  // Skip redundant metric-clone fallbacks when the real font is present? Keep Tinos/Arimo/Cousine
-  // since Tinos matches Times New Roman metrics and Cambria falls back to Tinos cleanly.
-  const eligible = manifest.filter((entry) => entry.missingVnCount === 0);
+  const [manifest, userFonts] = await Promise.all([
+    fetchLocalFontsManifest(),
+    listUserFonts().catch(() => []),
+  ]);
+  const eligible: LocalFontEntry[] = manifest.filter((entry) => entry.missingVnCount === 0);
 
   const results = await Promise.allSettled(
     eligible.map(async (entry) => {
@@ -354,19 +373,35 @@ async function loadVietnameseFonts(): Promise<{
     })
   );
 
-  const fonts: LoadedFont[] = [];
+  const fontsByKey = new Map<string, LoadedFont>();
   const completeFamiliesLower = new Set<string>();
   const familyMap = new Map<string, string>();
   for (const r of results) {
     if (r.status === 'fulfilled') {
-      fonts.push(r.value);
+      fontsByKey.set(r.value.memfsName.toLowerCase(), r.value);
       const key = r.value.family.toLowerCase();
       completeFamiliesLower.add(key);
       if (!familyMap.has(key)) familyMap.set(key, r.value.family);
     }
   }
+
+  // Merge user-uploaded fonts from IndexedDB (highest priority — e.g. original times.ttf)
+  for (const uf of userFonts) {
+    if (uf.missingVnCount > 0) continue;
+    const memfsName = `user_${sanitizeMemfsFilename(uf.filename)}`;
+    fontsByKey.set(memfsName.toLowerCase(), {
+      filename: uf.filename,
+      memfsName,
+      family: uf.family,
+      data: uf.data,
+    });
+    const key = uf.family.toLowerCase();
+    completeFamiliesLower.add(key);
+    if (!familyMap.has(key)) familyMap.set(key, uf.family);
+  }
+
   return {
-    fonts,
+    fonts: Array.from(fontsByKey.values()),
     completeFamiliesLower,
     familyDisplayNames: Array.from(familyMap.values()),
   };

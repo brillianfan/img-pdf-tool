@@ -1,5 +1,71 @@
 import { renderAsync } from "docx-preview";
-import { fetchLocalFontsManifest, buildLocalFontsCss } from "./localFonts";
+import JSZip from "jszip";
+import { fetchLocalFontsManifest, buildLocalFontsCss, type LocalFontEntry } from "./localFonts";
+import { listUserFonts, buildUserFontsCss, serializeUserFonts } from "./userFonts";
+
+/**
+ * Inspects a .docx archive and returns the unique font family names declared in
+ * document.xml, styles.xml, headers/footers, and theme1.xml (resolving theme refs).
+ */
+export async function inspectDocxFonts(file: File): Promise<string[]> {
+  try {
+    const zip = await JSZip.loadAsync(await file.arrayBuffer());
+    const found = new Map<string, string>(); // lower -> display
+
+    const addFont = (raw?: string | null) => {
+      if (!raw) return;
+      const clean = raw.replace(/&amp;/g, "&").replace(/&quot;/g, '"').trim();
+      if (!clean || clean.length > 64) return;
+      const lower = clean.toLowerCase();
+      if (lower.startsWith("+") || lower === "none" || lower === "symbol" || lower === "wingdings") {
+        return;
+      }
+      if (!found.has(lower)) found.set(lower, clean);
+    };
+
+    const xmlNames = Object.keys(zip.files).filter((name) =>
+      /^word\/(document|styles|numbering|footnotes|endnotes|header\d*|footer\d*|theme\/theme\d*)\.xml$/i.test(
+        name
+      )
+    );
+
+    const texts = await Promise.all(
+      xmlNames.map(async (name) => ({
+        name,
+        xml: await zip.files[name].async("string"),
+      }))
+    );
+
+    // Check if theme fonts are actually referenced
+    const usesMajorTheme = texts.some((t) => /Theme=["']major/i.test(t.xml));
+    const usesMinorTheme = texts.some((t) => /Theme=["']minor/i.test(t.xml));
+
+    for (const { name, xml } of texts) {
+      if (/theme\/theme\d*\.xml$/i.test(name)) {
+        if (usesMajorTheme) {
+          const m = xml.match(/<a:majorFont[\s\S]*?<a:latin[^>]*typeface="([^"]+)"/i);
+          if (m) addFont(m[1]);
+        }
+        if (usesMinorTheme) {
+          const m = xml.match(/<a:minorFont[\s\S]*?<a:latin[^>]*typeface="([^"]+)"/i);
+          if (m) addFont(m[1]);
+        }
+        continue;
+      }
+
+      for (const m of xml.matchAll(/<w:rFonts\b[^>]*>/gi)) {
+        const tag = m[0];
+        for (const attr of tag.matchAll(/\bw:(ascii|hAnsi|cs)="([^"]+)"/gi)) {
+          addFont(attr[2]);
+        }
+      }
+    }
+
+    return Array.from(found.values()).sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
 
 export interface RenderedDocxPayload {
   html: string;
@@ -90,42 +156,95 @@ function normalizeEmbeddedFonts(css: string): {
 
 function buildVietnameseFontFallbackCss(
   embeddedSlots: Set<string>,
-  coveredLocalFamilies: Set<string> = new Set()
+  coveredLocalFamilies: Set<string> = new Set(),
+  localManifest: LocalFontEntry[] = []
 ): string {
-  const aliasGroups: Array<{ names: string[]; locals: string[] }> = [
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const completeEntries = localManifest.filter((e) => e.missingVnCount === 0);
+
+  const findFamilyUrls = (candidates: string[]) => {
+    for (const fam of candidates) {
+      const matches = completeEntries.filter((e) => e.family.toLowerCase() === fam.toLowerCase());
+      if (matches.length > 0) return matches;
+    }
+    return [];
+  };
+
+  const aliasGroups: Array<{ names: string[]; preferredLocalFamilies: string[]; locals: string[] }> = [
     {
-      names: ["Times New Roman", "Times", "Cambria", "Georgia", "Palatino Linotype", "Palatino", "Book Antiqua", "Bookman Old Style", "Garamond"],
-      locals: ['local("Times New Roman")', 'local("Tinos")', 'local("Noto Serif")'],
+      names: [
+        "Times New Roman",
+        "Times",
+        "Cambria",
+        "Georgia",
+        "Palatino Linotype",
+        "Palatino",
+        "Book Antiqua",
+        "Bookman Old Style",
+        "Garamond",
+        "VNI-Times",
+        ".VnTime",
+        ".VnTimeH",
+      ],
+      preferredLocalFamilies: ["Times New Roman", "SVN-Times New Roman", "SVN-Times New Roman 2", "Tinos"],
+      locals: ['local("Times New Roman")', 'local("SVN-Times New Roman")', 'local("Tinos")', 'local("Noto Serif")'],
     },
     {
-      names: ["Arial", "Helvetica", "Tahoma", "Verdana", "Segoe UI", "Aptos", "Trebuchet MS"],
+      names: [
+        "Arial",
+        "Helvetica",
+        "Tahoma",
+        "Verdana",
+        "Segoe UI",
+        "Aptos",
+        "Trebuchet MS",
+        "VNI-Helve",
+        ".VnArial",
+        ".VnArialH",
+      ],
+      preferredLocalFamilies: ["Arial", "Arimo"],
       locals: ['local("Arial")', 'local("Arimo")', 'local("Noto Sans")'],
     },
     {
       names: ["Calibri", "Calibri Light"],
+      preferredLocalFamilies: ["Calibri", "Arial", "Arimo"],
       locals: ['local("Calibri")', 'local("Carlito")', 'local("Arimo")', 'local("Noto Sans")'],
     },
     {
       names: ["Courier New", "Courier", "Consolas"],
+      preferredLocalFamilies: ["Courier New", "Cousine"],
       locals: ['local("Courier New")', 'local("Cousine")'],
     },
     {
       names: ["Roboto"],
+      preferredLocalFamilies: ["Roboto", "Arial", "Arimo"],
       locals: ['local("Roboto")', 'local("Arimo")', 'local("Noto Sans")'],
     },
   ];
 
   const rules: string[] = [];
   for (const group of aliasGroups) {
+    const matchedFiles = findFamilyUrls(group.preferredLocalFamilies);
     for (const name of group.names) {
       if (coveredLocalFamilies.has(name.toLowerCase())) continue;
-      for (const weight of ["400", "700"]) {
-        for (const style of ["normal", "italic"]) {
-          const key = `${name.toLowerCase()}|${weight}|${style}`;
+      if (matchedFiles.length > 0) {
+        for (const f of matchedFiles) {
+          const key = `${name.toLowerCase()}|${f.weight}|${f.style}`;
           if (embeddedSlots.has(key)) continue;
+          const fmt = f.filename.toLowerCase().endsWith(".otf") ? "opentype" : "truetype";
           rules.push(
-            `@font-face { font-family: "${name}"; font-weight: ${weight}; font-style: ${style}; src: ${group.locals.join(", ")}; }`
+            `@font-face { font-family: "${name}"; font-weight: ${f.weight}; font-style: ${f.style}; src: url("${origin}${f.url}") format("${fmt}"); }`
           );
+        }
+      } else {
+        for (const weight of ["400", "700"]) {
+          for (const style of ["normal", "italic"]) {
+            const key = `${name.toLowerCase()}|${weight}|${style}`;
+            if (embeddedSlots.has(key)) continue;
+            rules.push(
+              `@font-face { font-family: "${name}"; font-weight: ${weight}; font-style: ${style}; src: ${group.locals.join(", ")}; }`
+            );
+          }
         }
       }
     }
@@ -305,10 +424,24 @@ export async function renderDocxToPreviewPayload(
       .map((s) => s.textContent ?? "")
       .join("\n");
     const { css: normalizedCss, embeddedFonts, embeddedSlots } = normalizeEmbeddedFonts(rawCss);
-    const localManifest = await fetchLocalFontsManifest().catch(() => []);
-    const { css: localFontCss, coveredFamilies } = buildLocalFontsCss(localManifest, embeddedSlots);
-    const aliasFallbackCss = buildVietnameseFontFallbackCss(embeddedSlots, coveredFamilies);
-    const fallbackFontCss = [localFontCss, aliasFallbackCss].filter(Boolean).join("\n");
+    const [localManifest, userFonts] = await Promise.all([
+      fetchLocalFontsManifest().catch(() => []),
+      listUserFonts().catch(() => []),
+    ]);
+    const { css: userFontCss, coveredFamilies: userCoveredFamilies, coveredSlots: userCoveredSlots } =
+      buildUserFontsCss(userFonts, embeddedSlots);
+    const mergedSlots = new Set<string>([...embeddedSlots, ...userCoveredSlots]);
+    const { css: localFontCss, coveredFamilies: localCoveredFamilies } = buildLocalFontsCss(
+      localManifest,
+      mergedSlots
+    );
+    const allCoveredFamilies = new Set<string>([...localCoveredFamilies, ...userCoveredFamilies]);
+    const aliasFallbackCss = buildVietnameseFontFallbackCss(
+      mergedSlots,
+      allCoveredFamilies,
+      localManifest
+    );
+    const fallbackFontCss = [localFontCss, userFontCss, aliasFallbackCss].filter(Boolean).join("\n");
     const html = bodyContainer.innerHTML;
 
     if (!html.trim()) {
@@ -506,6 +639,8 @@ export async function exportPayloadAsVectorPdf(
   }
 
   onProgress?.(35, "Đang gửi bố cục Word sang trình kết xuất PDF vector...");
+  const userFonts = await listUserFonts().catch(() => []);
+  const customFonts = userFonts.length > 0 ? serializeUserFonts(userFonts) : undefined;
   const response = await fetch("/api/render-html-pdf", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -513,6 +648,7 @@ export async function exportPayloadAsVectorPdf(
       html: payload.html,
       css: payload.css,
       title: file.name,
+      ...(customFonts && customFonts.length > 0 ? { customFonts } : {}),
     }),
   });
 

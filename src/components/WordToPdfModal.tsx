@@ -29,6 +29,7 @@ import {
   printDocxAreaNative,
   exportPayloadAsVectorPdf,
   convertDocToPdf,
+  inspectDocxFonts,
   type RenderedDocxPayload,
 } from '../lib/docxToPdf';
 import {
@@ -38,6 +39,13 @@ import {
   subscribeWasmEngineState,
   type WasmEngineState,
 } from '../lib/libreofficeWasm';
+import { fetchLocalFontsManifest } from '../lib/localFonts';
+import {
+  listUserFonts,
+  saveUserFontFiles,
+  clearUserFonts,
+  type StoredUserFont,
+} from '../lib/userFonts';
 
 interface WordQueueItem {
   id: string;
@@ -94,13 +102,77 @@ export const WordToPdfModal: React.FC<WordToPdfModalProps> = ({
   const [statusMsg, setStatusMsg] = useState<string>('');
   const [statusType, setStatusType] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
 
+  // Custom font management (IndexedDB — e.g. original times.ttf/timesbd.ttf/timesi.ttf/timesbi.ttf)
+  const [userFonts, setUserFonts] = useState<StoredUserFont[]>([]);
+  const [availableFamiliesLower, setAvailableFamiliesLower] = useState<Set<string>>(new Set());
+  const [docFonts, setDocFonts] = useState<string[]>([]);
+  const [hasRealTnr, setHasRealTnr] = useState<boolean>(true);
+  const [tnrFallbackName, setTnrFallbackName] = useState<string>('SVN-Times New Roman');
+  const [fontRevision, setFontRevision] = useState<number>(0);
+  const [fontNotice, setFontNotice] = useState<string>('');
+  const [wasmNeedsFontReload, setWasmNeedsFontReload] = useState<boolean>(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const fontInputRef = useRef<HTMLInputElement>(null);
   const renderTokenRef = useRef(0);
 
   const activeItem = items.find((it) => it.id === activeId) ?? null;
   const isEngineReady = wasmState.phase === 'ready';
   const isEngineLoading = wasmState.phase === 'loading' || wasmState.phase === 'idle';
   const isEngineUnavailable = wasmState.phase === 'unsupported' || wasmState.phase === 'error';
+
+  const refreshFontAvailability = useCallback(async () => {
+    const [localManifest, stored] = await Promise.all([
+      fetchLocalFontsManifest().catch(() => []),
+      listUserFonts().catch(() => []),
+    ]);
+    setUserFonts(stored);
+    const available = new Set<string>();
+    for (const f of localManifest) {
+      if (f.missingVnCount === 0) available.add(f.family.toLowerCase());
+    }
+    for (const f of stored) {
+      if (f.missingVnCount === 0) available.add(f.family.toLowerCase());
+    }
+    setAvailableFamiliesLower(available);
+    setHasRealTnr(available.has('times new roman'));
+    if (available.has('svn-times new roman')) setTnrFallbackName('SVN-Times New Roman');
+    else if (available.has('svn-times new roman 2')) setTnrFallbackName('SVN-Times New Roman 2');
+    else setTnrFallbackName('Tinos');
+  }, []);
+
+  useEffect(() => {
+    refreshFontAvailability();
+  }, [refreshFontAvailability, fontRevision]);
+
+  const handleUploadUserFonts = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    try {
+      const { added, skippedIncomplete } = await saveUserFontFiles(files);
+      if (added.length > 0) {
+        const fams = Array.from(new Set(added.map((a) => a.family))).join(', ');
+        setFontNotice(`Đã lưu ${added.length} tệp font (${fams}) vào trình duyệt.`);
+        setFontRevision((r) => r + 1);
+        if (isEngineReady) setWasmNeedsFontReload(true);
+      } else if (skippedIncomplete.length > 0) {
+        setFontNotice(`Bỏ qua do thiếu dấu tiếng Việt: ${skippedIncomplete.join(', ')}`);
+      } else {
+        setFontNotice('Vui lòng chọn tệp font .ttf hoặc .otf hợp lệ.');
+      }
+    } catch {
+      setFontNotice('Không thể đọc tệp font đã chọn.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleClearUserFonts = async () => {
+    await clearUserFonts();
+    setFontNotice('Đã xóa các font nạp thêm.');
+    setFontRevision((r) => r + 1);
+    if (isEngineReady) setWasmNeedsFontReload(true);
+  };
 
   // Subscribe to WASM engine state & start loading automatically on mount
   useEffect(() => {
@@ -164,6 +236,7 @@ export const WordToPdfModal: React.FC<WordToPdfModalProps> = ({
     if (!activeItem || !activeItem.isDocx) {
       setPreviewPayload(null);
       setPreviewError(null);
+      setDocFonts([]);
       setIsRenderingPreview(false);
       return;
     }
@@ -171,6 +244,12 @@ export const WordToPdfModal: React.FC<WordToPdfModalProps> = ({
     let cancelled = false;
     setIsRenderingPreview(true);
     setPreviewError(null);
+
+    inspectDocxFonts(activeItem.file)
+      .then((list) => {
+        if (!cancelled && renderTokenRef.current === token) setDocFonts(list);
+      })
+      .catch(() => {});
 
     renderDocxToPreviewPayload(activeItem.file, { avoidBreaks })
       .then((payload) => {
@@ -192,7 +271,7 @@ export const WordToPdfModal: React.FC<WordToPdfModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeItem, avoidBreaks]);
+  }, [activeItem, avoidBreaks, fontRevision]);
 
   const removeItem = (id: string) => {
     setItems((prev) => {
@@ -571,6 +650,84 @@ export const WordToPdfModal: React.FC<WordToPdfModalProps> = ({
                 )}
               </div>
 
+              {/* Original Font Status & Optional Browser Font Loader */}
+              <div className="rounded-2xl p-3 border border-slate-200 bg-white space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 text-[11px] leading-snug text-slate-600">
+                    {hasRealTnr ? (
+                      <span className="font-semibold text-emerald-700">
+                        Đã có font gốc Times New Roman
+                        {userFonts.length > 0 ? ` • +${userFonts.length} font từ máy` : ''}
+                      </span>
+                    ) : (
+                      <span>
+                        Times New Roman đang dùng <strong>{tnrFallbackName}</strong> trong source.
+                        {userFonts.length > 0 ? ` Đã nạp +${userFonts.length} font từ máy.` : ''}
+                      </span>
+                    )}
+                  </div>
+                  {userFonts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearUserFonts}
+                      title="Xóa font nạp thêm"
+                      className="text-[11px] font-semibold text-slate-400 hover:text-red-500 shrink-0 cursor-pointer"
+                    >
+                      Xóa
+                    </button>
+                  )}
+                </div>
+
+                {docFonts.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {docFonts.map((fam) => {
+                      const matched = availableFamiliesLower.has(fam.toLowerCase());
+                      return (
+                        <span
+                          key={fam}
+                          title={
+                            matched
+                              ? `Đã có font gốc ${fam} đầy đủ tiếng Việt`
+                              : `Chưa có tệp font gốc ${fam} — đang dùng font thay thế`
+                          }
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                            matched
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {matched ? '✓' : '⚠'} {fam}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => fontInputRef.current?.click()}
+                  className="w-full py-1.5 px-3 rounded-xl border border-dashed border-slate-300 hover:border-emerald-400 hover:bg-emerald-50/40 text-slate-700 text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5 text-emerald-600" />
+                  Nạp font gốc từ máy (.ttf / .otf)
+                </button>
+
+                {fontNotice && (
+                  <p className="text-[11px] text-slate-500 leading-snug">{fontNotice}</p>
+                )}
+
+                {wasmNeedsFontReload && (
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="w-full py-1.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Tải lại trang để áp dụng font mới vào WASM
+                  </button>
+                )}
+              </div>
+
               {/* Drag & Drop Zone */}
               <div
                 onDragOver={(e) => {
@@ -914,6 +1071,15 @@ export const WordToPdfModal: React.FC<WordToPdfModalProps> = ({
               }
               e.target.value = '';
             }}
+          />
+          {/* Hidden custom font file input */}
+          <input
+            ref={fontInputRef}
+            type="file"
+            accept=".ttf,.otf"
+            multiple
+            className="hidden"
+            onChange={handleUploadUserFonts}
           />
         </motion.div>
       </div>

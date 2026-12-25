@@ -1,4 +1,6 @@
 import fs from "fs/promises";
+import { existsSync } from "fs";
+import path from "path";
 import JSZip from "jszip";
 import WordExtractor from "word-extractor";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFImage, type PDFPage, type RGB } from "pdf-lib";
@@ -81,24 +83,85 @@ interface PageSetup {
   marginLeft: number;
 }
 
+function pickExisting(...candidates: string[]): string {
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return candidates[candidates.length - 1];
+}
+
+const VN_FONT_DIR = path.join(process.cwd(), "public", "fonts", "vn");
+
 const FONT_PATHS: Record<FontKind, { regular: string; bold: string; italic: string; boldItalic: string }> = {
   serif: {
-    regular: "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
-    bold: "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
-    italic: "/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf",
-    boldItalic: "/usr/share/fonts/truetype/noto/NotoSerif-BoldItalic.ttf",
+    regular: pickExisting(
+      path.join(VN_FONT_DIR, "times.ttf"),
+      path.join(VN_FONT_DIR, "SVN-Times New Roman.ttf"),
+      path.join(VN_FONT_DIR, "Tinos-Regular.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"
+    ),
+    bold: pickExisting(
+      path.join(VN_FONT_DIR, "timesbd.ttf"),
+      path.join(VN_FONT_DIR, "SVN-Times New Roman Bold.ttf"),
+      path.join(VN_FONT_DIR, "Tinos-Bold.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf"
+    ),
+    italic: pickExisting(
+      path.join(VN_FONT_DIR, "timesi.ttf"),
+      path.join(VN_FONT_DIR, "SVN-Times New Roman Italic.ttf"),
+      path.join(VN_FONT_DIR, "Tinos-Italic.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf"
+    ),
+    boldItalic: pickExisting(
+      path.join(VN_FONT_DIR, "timesbi.ttf"),
+      path.join(VN_FONT_DIR, "SVN-Times New Roman Bold Italic.ttf"),
+      path.join(VN_FONT_DIR, "Tinos-BoldItalic.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSerif-BoldItalic.ttf"
+    ),
   },
   sans: {
-    regular: "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    bold: "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    italic: "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
-    boldItalic: "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf",
+    regular: pickExisting(
+      path.join(VN_FONT_DIR, "arial.ttf"),
+      path.join(VN_FONT_DIR, "Arimo-Regular.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+    ),
+    bold: pickExisting(
+      path.join(VN_FONT_DIR, "arialbd.ttf"),
+      path.join(VN_FONT_DIR, "Arimo-Bold.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
+    ),
+    italic: pickExisting(
+      path.join(VN_FONT_DIR, "ariali.ttf"),
+      path.join(VN_FONT_DIR, "Arimo-Italic.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf"
+    ),
+    boldItalic: pickExisting(
+      path.join(VN_FONT_DIR, "arialbi.ttf"),
+      path.join(VN_FONT_DIR, "Arimo-BoldItalic.ttf"),
+      "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf"
+    ),
   },
   mono: {
-    regular: "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-    bold: "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf",
-    italic: "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Italic.ttf",
-    boldItalic: "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-BoldItalic.ttf",
+    regular: pickExisting(
+      path.join(VN_FONT_DIR, "cour.ttf"),
+      path.join(VN_FONT_DIR, "Cousine-Regular.ttf"),
+      "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"
+    ),
+    bold: pickExisting(
+      path.join(VN_FONT_DIR, "courbd.ttf"),
+      path.join(VN_FONT_DIR, "Cousine-Bold.ttf"),
+      "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf"
+    ),
+    italic: pickExisting(
+      path.join(VN_FONT_DIR, "couri.ttf"),
+      path.join(VN_FONT_DIR, "Cousine-Italic.ttf"),
+      "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Italic.ttf"
+    ),
+    boldItalic: pickExisting(
+      path.join(VN_FONT_DIR, "courbi.ttf"),
+      path.join(VN_FONT_DIR, "Cousine-BoldItalic.ttf"),
+      "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-BoldItalic.ttf"
+    ),
   },
 };
 
