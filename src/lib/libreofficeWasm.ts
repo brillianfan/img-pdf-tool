@@ -72,6 +72,7 @@ function buildDynamicFontconfigXml(completeFamiliesLower: Set<string>): string {
       'Times New Roman PS',
       'Times',
       'Cambria',
+      'Caladea',
       'Georgia',
       'Palatino Linotype',
       'Palatino',
@@ -99,9 +100,7 @@ function buildDynamicFontconfigXml(completeFamiliesLower: Set<string>): string {
   addFallbackIfMissing(['Calibri', 'Calibri Light'], calibriTarget);
   addFallbackIfMissing(['Courier New', 'CourierNewPSMT', 'Courier', 'Consolas'], monoTarget);
 
-  if (hasReal('Roboto')) {
-    // Real Roboto loaded — no substitution needed
-  } else {
+  if (!hasReal('Roboto')) {
     rules.push(buildFontRule('Roboto', sansTarget));
   }
 
@@ -125,6 +124,96 @@ ${rules.join('\n\n')}
     <prefer><family>${escapeXml(monoTarget)}</family></prefer>
   </alias>
 </fontconfig>
+`;
+}
+
+/**
+ * Generates LibreOffice user registrymodifications.xcu with the high-priority Font Replacement
+ * Table (org.openoffice.Office.Common/Font/Substitution, Always=true, OnScreenOnly=false).
+ * This overrides both internal VCL FontSubstitutions (e.g. timesnewroman -> liberationserif,
+ * cambria -> caladea) and fontconfig for exact Vietnamese rendering in PDF export.
+ */
+function buildRegistryModificationsXcu(completeFamiliesLower: Set<string>): string {
+  const hasReal = (fam: string) => completeFamiliesLower.has(fam.toLowerCase());
+  const pick = (candidates: string[], fallback: string) =>
+    candidates.find((c) => hasReal(c)) ?? fallback;
+
+  const serifTarget = pick(['Times New Roman', 'Tinos'], 'Noto Serif');
+  const sansTarget = pick(['Arial', 'Arimo'], 'Noto Sans');
+  const monoTarget = pick(['Courier New', 'Cousine'], 'Liberation Mono');
+  const calibriTarget = hasReal('Calibri') ? 'Calibri' : 'Carlito';
+
+  const pairs: Array<{ from: string; to: string }> = [];
+  const addPair = (from: string, to: string) => {
+    if (hasReal(from)) return;
+    if (from.toLowerCase() === to.toLowerCase()) return;
+    pairs.push({ from, to });
+  };
+
+  for (const fam of [
+    'Times New Roman',
+    'TimesNewRomanPSMT',
+    'Times New Roman PS',
+    'Times Roman',
+    'Times',
+    'Cambria',
+    'Caladea',
+    'Georgia',
+    'Palatino Linotype',
+    'Palatino',
+    'Book Antiqua',
+    'Bookman Old Style',
+    'Garamond',
+  ]) {
+    addPair(fam, serifTarget);
+  }
+
+  for (const fam of [
+    'Arial',
+    'ArialMT',
+    'Helvetica',
+    'Tahoma',
+    'Verdana',
+    'Segoe UI',
+    'Aptos',
+    'Trebuchet MS',
+    'Trebuchet',
+  ]) {
+    addPair(fam, sansTarget);
+  }
+
+  for (const fam of ['Calibri', 'Calibri Light']) {
+    addPair(fam, calibriTarget);
+  }
+
+  for (const fam of ['Courier New', 'CourierNewPSMT', 'Courier', 'Consolas']) {
+    addPair(fam, monoTarget);
+  }
+
+  if (!hasReal('Roboto')) {
+    addPair('Roboto', sansTarget);
+  }
+
+  const pairItems = pairs
+    .map(
+      (p, idx) => `  <item oor:path="/org.openoffice.Office.Common/Font/Substitution/FontPairs">
+    <node oor:name="_${idx}" oor:op="replace">
+      <prop oor:name="ReplaceFont" oor:op="fuse"><value>${escapeXml(p.from)}</value></prop>
+      <prop oor:name="SubstituteFont" oor:op="fuse"><value>${escapeXml(p.to)}</value></prop>
+      <prop oor:name="OnScreenOnly" oor:op="fuse"><value>false</value></prop>
+      <prop oor:name="Always" oor:op="fuse"><value>true</value></prop>
+    </node>
+  </item>`
+    )
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <item oor:path="/org.openoffice.Setup/L10N"><prop oor:name="ooLocale" oor:op="fuse"><value>en-US</value></prop></item>
+  <item oor:path="/org.openoffice.Setup/Office"><prop oor:name="ooSetupInstCompleted" oor:op="fuse"><value>true</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Common/Font/Substitution"><prop oor:name="Replacement" oor:op="fuse"><value>true</value></prop></item>
+${pairItems}
+</oor:items>
 `;
 }
 
@@ -395,13 +484,15 @@ function injectVietnameseFontConfig(
 
   if (!FS && !createDataFile) return;
 
-  // Write ONLY to /usr/share/fonts/truetype/vn-metrics and 99-vietnamese-metrics.conf.
-  // Neither exists in soffice.data, preventing EEXIST crashes in Emscripten's DataRequest.finish().
+  // Write ONLY to non-existent paths in soffice.data (/usr/share/fonts/truetype/vn-metrics,
+  // 99-vietnamese-metrics.conf, user/registrymodifications.xcu) to prevent EEXIST crashes.
   const fontDir = '/usr/share/fonts/truetype/vn-metrics';
   const confDir = '/instdir/share/fontconfig/conf.d';
+  const userProfileDir = '/home/web_user/.config/zetaoffice/4/user';
 
   ensureDir(FS, fontDir, createPath);
   ensureDir(FS, confDir, createPath);
+  ensureDir(FS, userProfileDir, createPath);
 
   for (const font of fonts) {
     writeMemfsFileSafe(FS, createDataFile, fontDir, font.memfsName, font.data);
@@ -415,6 +506,16 @@ function injectVietnameseFontConfig(
     confDir,
     '99-vietnamese-metrics.conf',
     encoder.encode(dynamicXml)
+  );
+
+  // High-priority LibreOffice Font Replacement Table (Always=true, OnScreenOnly=false)
+  const regModXml = buildRegistryModificationsXcu(completeFamiliesLower);
+  writeMemfsFileSafe(
+    FS,
+    createDataFile,
+    userProfileDir,
+    'registrymodifications.xcu',
+    encoder.encode(regModXml)
   );
 }
 
