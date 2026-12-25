@@ -18,11 +18,11 @@ export interface WasmEngineState {
 }
 
 const SOFFICE_CDN_BASE = 'https://cdn.zetaoffice.net/zetaoffice_latest/';
-const WASM_CACHE_NAME = 'libreoffice-wasm-cache-v1';
-
 const INIT_LOADING_MESSAGE = 'Đang khởi tạo bộ máy xử lý tài liệu (chỉ tải lần đầu)...';
 
-// Full Vietnamese Unicode TTF fonts bundled under /public/fonts/vn/ (0 missing diacritics)
+// Full Vietnamese Unicode TTF fonts bundled under /public/fonts/vn/ (0 missing diacritics).
+// Mounted under /usr/share/fonts/truetype/noto (NOT /instdir/share/fonts/truetype) so they
+// never collide with files unpacked from soffice.data during Emscripten's preRun (which throws EEXIST).
 const VIETNAMESE_FONT_FILES = [
   'NotoSans-Regular.ttf',
   'NotoSans-Bold.ttf',
@@ -34,12 +34,11 @@ const VIETNAMESE_FONT_FILES = [
   'NotoSerif-BoldItalic.ttf',
 ] as const;
 
-// Fontconfig substitution rules so Word fonts with missing Vietnamese glyphs in
-// Liberation/DejaVu map cleanly to Noto Serif / Noto Sans inside LibreOffice WASM.
+// Fontconfig substitution rules (placed at 99-vietnamese.conf, which does not exist in soffice.data)
+// so common Word fonts map cleanly to full-Vietnamese Noto Serif / Noto Sans inside LibreOffice WASM.
 const VIETNAMESE_FONTCONFIG_XML = `<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
-  <dir>/instdir/share/fonts/truetype</dir>
   <dir>/usr/share/fonts/truetype/noto</dir>
 
   <alias binding="strong">
@@ -135,6 +134,7 @@ declare global {
     FS?: {
       mkdirTree?: (path: string) => void;
       mkdir?: (path: string) => void;
+      analyzePath?: (path: string) => { exists: boolean };
       writeFile: (path: string, data: Uint8Array) => void;
       readFile: (path: string, opts?: { encoding?: string }) => Uint8Array;
       unlink: (path: string) => void;
@@ -145,6 +145,7 @@ declare global {
 type StateListener = (state: WasmEngineState) => void;
 
 const listeners = new Set<StateListener>();
+
 function detectInIframe(): boolean {
   if (typeof window === 'undefined') return false;
   try {
@@ -222,86 +223,6 @@ function formatMB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-async function fetchWithProgressAndCache(
-  url: string,
-  fallbackTotalBytes: number,
-  onProgress: (loadedBytes: number, totalBytes: number) => void
-): Promise<ArrayBuffer> {
-  // Try browser Cache API first for instant repeat visits
-  let cache: Cache | null = null;
-  if (typeof caches !== 'undefined') {
-    try {
-      cache = await caches.open(WASM_CACHE_NAME);
-      const cached = await cache.match(url);
-      if (cached && cached.ok) {
-        const buf = await cached.arrayBuffer();
-        onProgress(buf.byteLength, buf.byteLength);
-        return buf;
-      }
-    } catch {
-      cache = null;
-    }
-  }
-
-  const response = await fetch(url, { mode: 'cors' });
-  if (!response.ok) {
-    throw new Error(`Không thể tải tài nguyên (${response.status}) từ ${url}`);
-  }
-
-  const contentLengthHeader = Number(response.headers.get('content-length') || 0);
-  const contentEncoding = (response.headers.get('content-encoding') || '').toLowerCase();
-  // When Brotli/gzip is applied, content-length reflects compressed size while
-  // reader chunks yield decompressed bytes; use uncompressed estimate when encoded.
-  const totalBytes =
-    contentEncoding && contentEncoding !== 'identity'
-      ? Math.max(fallbackTotalBytes, contentLengthHeader)
-      : contentLengthHeader || fallbackTotalBytes;
-
-  if (!response.body) {
-    const buf = await response.arrayBuffer();
-    onProgress(buf.byteLength, buf.byteLength);
-    return buf;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress(loaded, Math.max(totalBytes, loaded));
-    }
-  }
-
-  const merged = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  // Store uncompressed binary in Cache API (with explicit MIME type) if supported
-  if (cache) {
-    try {
-      const mime = url.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-      await cache.put(
-        url,
-        new Response(merged.slice().buffer, {
-          headers: { 'Content-Type': mime },
-        })
-      );
-    } catch {
-      // Quota exceeded or restricted storage — safe to ignore
-    }
-  }
-
-  return merged.buffer;
-}
-
 async function loadVietnameseFonts(): Promise<LoadedFont[]> {
   const results = await Promise.allSettled(
     VIETNAMESE_FONT_FILES.map(async (filename) => {
@@ -368,7 +289,7 @@ function ensureDir(
   }
 }
 
-function writeMemfsFile(
+function writeMemfsFileSafe(
   FS: Window['FS'] | undefined,
   createDataFile:
     | ((
@@ -384,27 +305,32 @@ function writeMemfsFile(
   filename: string,
   data: Uint8Array
 ) {
+  const fullPath = `${dir}/${filename}`;
   try {
     if (FS && typeof FS.writeFile === 'function') {
-      FS.writeFile(`${dir}/${filename}`, data);
+      FS.writeFile(fullPath, data);
       return;
     }
   } catch {
     // Fall through to FS_createDataFile
   }
   try {
+    if (FS?.analyzePath?.(fullPath)?.exists) {
+      return;
+    }
+  } catch {
+    // Ignore analyzePath failure
+  }
+  try {
     if (createDataFile) {
       createDataFile(dir, filename, data, true, true, false);
     }
   } catch {
-    // Already exists or readonly path
+    // File already exists or readonly path — never crash Emscripten preRun
   }
 }
 
-function injectFontsIntoMemfs(
-  mod: Record<string, unknown>,
-  fonts: LoadedFont[]
-) {
+function injectVietnameseFontConfig(mod: Record<string, unknown>, fonts: LoadedFont[]) {
   const FS = window.FS || (mod.FS as Window['FS'] | undefined);
   const createPath =
     typeof mod.FS_createPath === 'function'
@@ -424,22 +350,20 @@ function injectFontsIntoMemfs(
 
   if (!FS && !createDataFile) return;
 
-  const targetDirs = ['/instdir/share/fonts/truetype', '/usr/share/fonts/truetype/noto'];
+  // IMPORTANT: Write ONLY to /usr/share/fonts/truetype/noto and 99-vietnamese.conf.
+  // Neither exists in soffice.data, preventing EEXIST crashes in Emscripten's DataRequest.finish().
+  const fontDir = '/usr/share/fonts/truetype/noto';
   const confDir = '/instdir/share/fontconfig/conf.d';
 
-  for (const dir of targetDirs) {
-    ensureDir(FS, dir, createPath);
-  }
+  ensureDir(FS, fontDir, createPath);
   ensureDir(FS, confDir, createPath);
 
   for (const font of fonts) {
-    for (const dir of targetDirs) {
-      writeMemfsFile(FS, createDataFile, dir, font.filename, font.data);
-    }
+    writeMemfsFileSafe(FS, createDataFile, fontDir, font.filename, font.data);
   }
 
   const encoder = new TextEncoder();
-  writeMemfsFile(
+  writeMemfsFileSafe(
     FS,
     createDataFile,
     confDir,
@@ -450,10 +374,9 @@ function injectFontsIntoMemfs(
 
 function loadScript(src: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const existing = document.querySelector(`script[data-libreoffice-wasm="true"]`);
-    if (existing) {
-      resolve();
-      return;
+    const prev = document.querySelector('script[data-libreoffice-wasm="true"]');
+    if (prev && prev.parentNode) {
+      prev.parentNode.removeChild(prev);
     }
     const script = document.createElement('script');
     script.src = src;
@@ -467,9 +390,20 @@ function loadScript(src: string): Promise<void> {
   });
 }
 
+function setProgressMonotonic(nextProgress: number, detailText: string) {
+  const clamped = Math.max(currentState.progress, Math.min(99, Math.round(nextProgress)));
+  emitState({
+    phase: 'loading',
+    progress: clamped,
+    statusText: INIT_LOADING_MESSAGE,
+    detailText,
+  });
+}
+
 /**
  * Initializes the LibreOffice WebAssembly runtime once (singleton).
- * Downloads soffice.wasm, soffice.data, and Vietnamese fonts into MEMFS with live progress.
+ * Lets Emscripten stream-compile soffice.wasm (WebAssembly.instantiateStreaming) and
+ * stream-load soffice.data directly to avoid 600MB+ double-buffering & EEXIST crashes.
  */
 export function initLibreOfficeWasm(): Promise<void> {
   if (currentState.phase === 'ready' && thrPort) {
@@ -492,73 +426,26 @@ export function initLibreOfficeWasm(): Promise<void> {
   }
 
   initPromise = (async () => {
+    let abortReject: ((err: Error) => void) | null = null;
+    let lastErrorLine = '';
+    let maxDepsSeen = 0;
+
     emitState({
       phase: 'loading',
-      progress: 3,
+      progress: 4,
       statusText: INIT_LOADING_MESSAGE,
-      detailText: 'Đang nạp bộ font tiếng Việt Unicode & kết nối CDN ZetaOffice...',
+      detailText: 'Đang nạp bộ font tiếng Việt Unicode...',
       error: null,
     });
 
     try {
-      // Track parallel byte downloads across soffice.wasm + soffice.data + fonts
-      const ESTIMATED_WASM_BYTES = 140 * 1024 * 1024;
-      const ESTIMATED_DATA_BYTES = 16 * 1024 * 1024;
-
-      let wasmLoaded = 0;
-      let wasmTotal = ESTIMATED_WASM_BYTES;
-      let dataLoaded = 0;
-      let dataTotal = ESTIMATED_DATA_BYTES;
-      let fontsDone = false;
-
-      const updateDownloadProgress = () => {
-        const wasmRatio = Math.min(1, wasmLoaded / Math.max(1, wasmTotal));
-        const dataRatio = Math.min(1, dataLoaded / Math.max(1, dataTotal));
-        // Weight: WASM 55%, data 22%, fonts 8% => up to 85% before runtime boot
-        const pct = Math.round(5 + wasmRatio * 52 + dataRatio * 20 + (fontsDone ? 8 : 0));
-        emitState({
-          phase: 'loading',
-          progress: Math.min(84, Math.max(5, pct)),
-          statusText: INIT_LOADING_MESSAGE,
-          detailText: `Đã tải ${formatMB(wasmLoaded + dataLoaded)} dữ liệu engine • ${
-            fontsDone ? 'Đã nạp font tiếng Việt' : 'Đang nạp font tiếng Việt...'
-          }`,
-        });
-      };
-
-      const fontsPromise = loadVietnameseFonts().then((fonts) => {
-        fontsDone = true;
-        updateDownloadProgress();
-        return fonts;
-      });
-
-      const [wasmBuffer, dataBuffer, loadedFonts] = await Promise.all([
-        fetchWithProgressAndCache(
-          `${SOFFICE_CDN_BASE}soffice.wasm`,
-          ESTIMATED_WASM_BYTES,
-          (loaded, total) => {
-            wasmLoaded = loaded;
-            wasmTotal = total;
-            updateDownloadProgress();
-          }
-        ),
-        fetchWithProgressAndCache(
-          `${SOFFICE_CDN_BASE}soffice.data`,
-          ESTIMATED_DATA_BYTES,
-          (loaded, total) => {
-            dataLoaded = loaded;
-            dataTotal = total;
-            updateDownloadProgress();
-          }
-        ),
-        fontsPromise,
-      ]);
-
+      // 1. Load Vietnamese Unicode fonts (~4.4 MB from same-origin /fonts/vn/)
+      const loadedFonts = await loadVietnameseFonts();
       emitState({
         phase: 'loading',
-        progress: 86,
+        progress: 12,
         statusText: INIT_LOADING_MESSAGE,
-        detailText: `Đang biên dịch WebAssembly & nạp ${loadedFonts.length} font tiếng Việt vào MEMFS...`,
+        detailText: `Đã nạp ${loadedFonts.length} font tiếng Việt • Đang kết nối CDN ZetaOffice...`,
         fontsLoaded: loadedFonts.length,
       });
 
@@ -575,7 +462,7 @@ export function initLibreOfficeWasm(): Promise<void> {
 
       const preRunHooks: Array<() => void> = [
         () => {
-          injectFontsIntoMemfs(mod, loadedFonts);
+          injectVietnameseFontConfig(mod, loadedFonts);
         },
       ];
 
@@ -589,73 +476,126 @@ export function initLibreOfficeWasm(): Promise<void> {
           [`importScripts('${SOFFICE_CDN_BASE}soffice.js');`],
           { type: 'text/javascript' }
         ),
-        wasmBinary: wasmBuffer,
-        getPreloadedPackage: (pkgName: string) => {
-          if (pkgName.includes('soffice.data')) {
-            return dataBuffer;
-          }
-          return null;
-        },
         preRun: preRunHooks,
+        print: (text: string) => {
+          if (text) console.log('[LibreOffice WASM]', text);
+        },
+        printErr: (text: string) => {
+          if (!text) return;
+          console.warn('[LibreOffice WASM]', text);
+          lastErrorLine = String(text);
+        },
+        onAbort: (reason: unknown) => {
+          const msg = `LibreOffice WASM dừng đột ngột: ${String(reason || lastErrorLine || 'Abort')}`;
+          console.error('[LibreOffice WASM Abort]', msg);
+          abortReject?.(new Error(msg));
+        },
+        monitorRunDependencies: (left: number) => {
+          if (left > maxDepsSeen) maxDepsSeen = left;
+          if (maxDepsSeen > 0 && left > 0) {
+            const doneRatio = Math.max(0, Math.min(1, (maxDepsSeen - left) / maxDepsSeen));
+            const pct = 72 + doneRatio * 16;
+            setProgressMonotonic(
+              pct,
+              `Đang giải nén hệ thống tệp ảo MEMFS (còn ${left} mục)...`
+            );
+          }
+        },
         setStatus: (text: string) => {
           if (!text) return;
+          // Parse real byte progress from Emscripten: "Downloading data... (12345/99520604)"
+          const match = text.match(/\((\d+)\/(\d+)\)/);
+          if (match) {
+            const loaded = Number(match[1]);
+            const total = Math.max(1, Number(match[2]));
+            const ratio = Math.min(1, loaded / total);
+            const pct = 15 + ratio * 57; // 15% -> 72%
+            setProgressMonotonic(
+              pct,
+              `Đang tải dữ liệu LibreOffice (${formatMB(loaded)} / ${formatMB(total)})...`
+            );
+            return;
+          }
           const lower = text.toLowerCase();
-          if (lower.includes('running')) {
-            emitState({
-              phase: 'loading',
-              progress: 94,
-              statusText: INIT_LOADING_MESSAGE,
-              detailText: 'Đang khởi động nhân xử lý văn bản LibreOffice...',
-            });
+          if (lower.includes('downloading')) {
+            setProgressMonotonic(20, 'Đang tải bộ máy LibreOffice WebAssembly từ CDN...');
           } else if (lower.includes('prepar')) {
-            emitState({
-              phase: 'loading',
-              progress: 90,
-              statusText: INIT_LOADING_MESSAGE,
-              detailText: 'Đang chuẩn bị hệ thống tệp ảo MEMFS...',
-            });
+            setProgressMonotonic(82, 'Đang chuẩn bị hệ thống tệp ảo MEMFS...');
+          } else if (lower.includes('running')) {
+            setProgressMonotonic(90, 'Đang khởi động nhân xử lý văn bản LibreOffice...');
           }
         },
       };
 
       (window as unknown as { Module?: Record<string, unknown> }).Module = mod;
 
+      // 2. Load soffice.js — Emscripten handles streaming WASM compile & data package unpack natively
+      setProgressMonotonic(15, 'Đang tải nhân xử lý LibreOffice WebAssembly (soffice.js)...');
       await loadScript(`${SOFFICE_CDN_BASE}soffice.js`);
-
-      emitState({
-        phase: 'loading',
-        progress: 92,
-        statusText: INIT_LOADING_MESSAGE,
-        detailText: 'Đang kết nối luồng xử lý tài liệu (UNO Thread)...',
-      });
 
       const unoMainPromise = mod.uno_main as Promise<MessagePort> | undefined;
       if (!unoMainPromise) {
         throw new Error('Không khởi tạo được kênh giao tiếp UNO (Module.uno_main).');
       }
 
-      const port = await unoMainPromise;
-      thrPort = port;
-
-      // Ensure fonts exist in MEMFS even if preRun timing differed
-      injectFontsIntoMemfs(mod, loadedFonts);
-
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          reject(new Error('Quá thời gian khởi tạo nhân LibreOffice WASM (120 giây).'));
+      // Race uno_main against explicit abort errors and a generous timeout
+      const port = await new Promise<MessagePort>((resolve, reject) => {
+        abortReject = reject;
+        const timer = setTimeout(() => {
+          const hint = lastErrorLine ? ` (${lastErrorLine.slice(0, 140)})` : '';
+          reject(new Error(`Quá thời gian khởi tạo kênh UNO của LibreOffice WASM${hint}.`));
         }, 120_000);
+
+        // Give gentle visual feedback during streaming WASM compile before setStatus fires
+        let pulse = currentState.progress;
+        const pulseTimer = setInterval(() => {
+          if (currentState.phase !== 'loading') {
+            clearInterval(pulseTimer);
+            return;
+          }
+          if (currentState.progress < 70 && pulse < 70) {
+            pulse = Math.max(pulse + 2, currentState.progress);
+            setProgressMonotonic(
+              pulse,
+              currentState.detailText || 'Đang tải & biên dịch WebAssembly...'
+            );
+          } else if (currentState.progress >= 88 && currentState.progress < 93) {
+            pulse = Math.min(93, currentState.progress + 1);
+            setProgressMonotonic(pulse, 'Đang kết nối luồng xử lý tài liệu (UNO Thread)...');
+          }
+        }, 1200);
+
+        unoMainPromise.then(
+          (p) => {
+            clearTimeout(timer);
+            clearInterval(pulseTimer);
+            resolve(p);
+          },
+          (err) => {
+            clearTimeout(timer);
+            clearInterval(pulseTimer);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        );
+      });
+
+      thrPort = port;
+      setProgressMonotonic(95, 'Đã kết nối luồng UNO, đang nạp trình chuyển đổi PDF vector...');
+
+      // 3. Handshake with ZetaHelper wrapper & office_thread.js
+      await new Promise<void>((resolve, reject) => {
+        abortReject = reject;
+        const timeout = setTimeout(() => {
+          const hint = lastErrorLine ? ` (${lastErrorLine.slice(0, 140)})` : '';
+          reject(new Error(`Quá thời gian khởi động luồng office_thread${hint}.`));
+        }, 90_000);
 
         port.onmessage = (e: MessageEvent) => {
           const msg = e.data || {};
           switch (msg.cmd) {
             case 'ZetaHelper::thr_started': {
               window.dispatchEvent(new Event('resize'));
-              emitState({
-                phase: 'loading',
-                progress: 97,
-                statusText: INIT_LOADING_MESSAGE,
-                detailText: 'Đang hoàn tất cấu hình bộ chuyển đổi vector PDF...',
-              });
+              setProgressMonotonic(97, 'Đang hoàn tất cấu hình bộ chuyển đổi vector PDF...');
               port.postMessage({
                 cmd: 'ZetaHelper::run_thr_script',
                 threadJs: officeThreadUrl,
@@ -682,7 +622,9 @@ export function initLibreOfficeWasm(): Promise<void> {
               if (job) {
                 clearTimeout(job.timer);
                 pendingJobs.delete(msg.id);
-                job.reject(new Error(msg.message || 'Lỗi chuyển đổi tài liệu trong LibreOffice WASM.'));
+                job.reject(
+                  new Error(msg.message || 'Lỗi chuyển đổi tài liệu trong LibreOffice WASM.')
+                );
               }
               break;
             }
